@@ -22,6 +22,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_BASE_URL, SESSION_PREFIX, TURN_EFFORT, TURN_META
 from .meta import build_turn_meta
+from .reply import silent_result
 from .stream import LineSplitter, TurnError, wire_line_to_delta
 
 # A turn legitimately runs for minutes while the daemon uses tools; only the
@@ -81,6 +82,7 @@ class MentatConversationEntity(
             ),
             "effort": TURN_EFFORT,
         }
+        spoken: list[str] = []
         try:
             async with session.post(
                 f"{self._base_url}/v1/conversation", json=body, timeout=TIMEOUT
@@ -88,7 +90,7 @@ class MentatConversationEntity(
                 if response.status != 200:
                     raise TurnError(f"daemon answered HTTP {response.status}")
                 async for _content in chat_log.async_add_delta_content_stream(
-                    self.entity_id, _deltas(response)
+                    self.entity_id, _deltas(response, spoken)
                 ):
                     pass
         except (TurnError, aiohttp.ClientError, TimeoutError) as err:
@@ -102,14 +104,31 @@ class MentatConversationEntity(
             return conversation.ConversationResult(
                 response=intent_response, conversation_id=chat_log.conversation_id
             )
+        if (silent := silent_result("".join(spoken))) is not None:
+            # Nothing to say: HA skips TTS and the speaker stays quiet.
+            silent_response = intent.IntentResponse(language=user_input.language)
+            silent_response.async_set_speech(silent.speech)
+            return conversation.ConversationResult(
+                response=silent_response,
+                conversation_id=chat_log.conversation_id,
+                continue_conversation=silent.continue_conversation,
+            )
         return conversation.async_get_result_from_chat_log(user_input, chat_log)
 
 
-async def _deltas(response: aiohttp.ClientResponse) -> AsyncGenerator[dict[str, Any]]:
-    """Translate the NDJSON response body into assistant content deltas."""
+async def _deltas(
+    response: aiohttp.ClientResponse, spoken: list[str]
+) -> AsyncGenerator[dict[str, Any]]:
+    """Translate the NDJSON response body into assistant content deltas.
+
+    Every streamed text fragment is also appended to ``spoken`` so the caller
+    can tell whether the turn's final text was silent.
+    """
     yield {"role": "assistant"}
     splitter = LineSplitter()
     async for chunk in response.content.iter_any():
         for line in splitter.feed(chunk):
             if (delta := wire_line_to_delta(line)) is not None:
+                if (text := delta.get("content")) is not None:
+                    spoken.append(text)
                 yield delta
