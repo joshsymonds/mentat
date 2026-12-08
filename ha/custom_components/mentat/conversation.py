@@ -21,7 +21,8 @@ from homeassistant.helpers import (
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_BASE_URL, SESSION_PREFIX, TURN_EFFORT, TURN_META
-from .meta import build_turn_meta
+from .followup import FollowupTracker, decide_continue, media_player_active
+from .meta import build_turn_meta, resolve_satellite
 from .reply import silent_result
 from .stream import LineSplitter, TurnError, wire_line_to_delta
 
@@ -56,6 +57,7 @@ class MentatConversationEntity(
         """Initialize the agent."""
         self._attr_unique_id = config_entry.entry_id
         self._base_url = str(config_entry.data[CONF_BASE_URL]).rstrip("/")
+        self._followups = FollowupTracker()
 
     @property
     def supported_languages(self) -> list[str] | Literal["*"]:
@@ -69,6 +71,12 @@ class MentatConversationEntity(
     ) -> conversation.ConversationResult:
         """Stream one daemon turn into the chat log."""
         session = aiohttp_client.async_get_clientsession(self.hass)
+        entities = entity_registry.async_get(self.hass)
+        devices = device_registry.async_get(self.hass)
+        areas = area_registry.async_get(self.hass)
+        satellite = resolve_satellite(
+            user_input.satellite_id, user_input.device_id, entities, devices, areas
+        )
         body = {
             "session_id": SESSION_PREFIX + chat_log.conversation_id,
             "text": user_input.text,
@@ -76,9 +84,9 @@ class MentatConversationEntity(
                 TURN_META,
                 user_input.device_id,
                 user_input.satellite_id,
-                entity_registry.async_get(self.hass),
-                device_registry.async_get(self.hass),
-                area_registry.async_get(self.hass),
+                entities,
+                devices,
+                areas,
             ),
             "effort": TURN_EFFORT,
         }
@@ -113,7 +121,19 @@ class MentatConversationEntity(
                 conversation_id=chat_log.conversation_id,
                 continue_conversation=silent.continue_conversation,
             )
-        return conversation.async_get_result_from_chat_log(user_input, chat_log)
+        result = conversation.async_get_result_from_chat_log(user_input, chat_log)
+        result.continue_conversation = decide_continue(
+            "".join(spoken),
+            chat_log.conversation_id,
+            self._followups,
+            media_player_active(
+                satellite,
+                entities.entities.values(),
+                devices,
+                lambda eid: (s.state if (s := self.hass.states.get(eid)) else None),
+            ),
+        )
+        return result
 
 
 async def _deltas(
