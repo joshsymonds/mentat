@@ -11,10 +11,17 @@ from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import MATCH_ALL
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import aiohttp_client, intent
+from homeassistant.helpers import (
+    aiohttp_client,
+    area_registry,
+    device_registry,
+    entity_registry,
+    intent,
+)
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_BASE_URL, SESSION_PREFIX, TURN_EFFORT, TURN_META
+from .meta import build_turn_meta
 from .stream import LineSplitter, TurnError, wire_line_to_delta
 
 # A turn legitimately runs for minutes while the daemon uses tools; only the
@@ -64,7 +71,14 @@ class MentatConversationEntity(
         body = {
             "session_id": SESSION_PREFIX + chat_log.conversation_id,
             "text": user_input.text,
-            "meta": TURN_META,
+            "meta": build_turn_meta(
+                TURN_META,
+                user_input.device_id,
+                user_input.satellite_id,
+                entity_registry.async_get(self.hass),
+                device_registry.async_get(self.hass),
+                area_registry.async_get(self.hass),
+            ),
             "effort": TURN_EFFORT,
         }
         try:
