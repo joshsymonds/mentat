@@ -175,6 +175,7 @@ class FollowupDecisionTest(unittest.TestCase):
                 "Want the lights on?",
                 tracker,
                 entries=[speaker],
+                devices={SATELLITE_DEVICE: FakeDevice(area_id="kitchen")},
                 states={"media_player.kitchen_speaker": "playing"},
             )
         )
