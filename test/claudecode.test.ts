@@ -15,7 +15,7 @@ import {
   type QueryFn,
 } from '../src/claudecode.ts';
 import { nullLogger, type Logger } from '../src/log.ts';
-import { turnPolicy, type PolicyFn, type TurnContext } from '../src/policy.ts';
+import { householdDenial, turnPolicy, type PolicyFn, type TurnContext } from '../src/policy.ts';
 
 // Minimal valid message shapes for orchestration tests (serialization,
 // capacity, abandonment). Protocol-shape fidelity is covered by the recorded
@@ -2035,5 +2035,174 @@ describe('idle memory write-up fork', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('home-assistant writeup from answered turns', () => {
+  const HOUSEHOLD_META = { surface: 'home-assistant', user: 'josh' };
+
+  interface RecordedQuery {
+    options: Options;
+    inputs: SDKUserMessage[];
+  }
+
+  /**
+   * A QueryFn that records each query's options and the prompts it receives.
+   * `reply` gives the batch for one input: queryIndex 0 is the conversation's
+   * child, and any later query is a write-up.
+   */
+  function recordingQueries(
+    reply: (queryIndex: number, turnIndex: number) => Promise<unknown[]>,
+  ): { fn: QueryFn; queries: RecordedQuery[] } {
+    const queries: RecordedQuery[] = [];
+    const fn: QueryFn = ({ prompt, options }) => {
+      const query: RecordedQuery = { options, inputs: [] };
+      const queryIndex = queries.push(query) - 1;
+      async function* messages(): AsyncGenerator {
+        let turnIndex = 0;
+        for await (const input of prompt) {
+          query.inputs.push(input);
+          yield* await reply(queryIndex, turnIndex);
+          turnIndex += 1;
+        }
+      }
+      const iterable = messages();
+      return {
+        [Symbol.asyncIterator]: () => iterable[Symbol.asyncIterator](),
+        interrupt: () => Promise.resolve(),
+        close: vi.fn(),
+      };
+    };
+    return { fn, queries };
+  }
+
+  function memoryStore() {
+    return {
+      index: vi.fn<() => Promise<string>>().mockResolvedValue('synthetic index'),
+      tombstones: vi.fn<() => Promise<string>>().mockResolvedValue(''),
+    };
+  }
+
+  it('writeup: a home-assistant session with an answered and a silent turn writes up the answered text, without resuming or forking', async () => {
+    const { fn, queries } = recordingQueries((queryIndex, turnIndex) => Promise.resolve(
+      queryIndex === 0
+        ? [resultMsg('synthetic-cli-uuid', turnIndex === 0 ? 'synthetic answered reply' : '')]
+        : [resultMsg('write-up-uuid', 'written')],
+    ));
+    const statePath = join(mkdtempSync(join(tmpdir(), 'mentat-writeup-state-')), 'state.json');
+    writeFileSync(statePath, JSON.stringify({ 'synthetic-session': 'prior-cli-uuid' }));
+    const backend = new ClaudeCode(makeConfig({ queryFn: fn, memory: memoryStore(), statePath }));
+    const backendWithCloseOptions: Pick<Backend, 'closeSession'> = backend;
+
+    await collect(await backend.converse({
+      sessionId: 'synthetic-session', text: 'synthetic answered utterance', meta: HOUSEHOLD_META,
+    }));
+    await collect(await backend.converse({
+      sessionId: 'synthetic-session', text: 'synthetic silent utterance', meta: HOUSEHOLD_META,
+    }));
+    await backendWithCloseOptions.closeSession('synthetic-session', { writeUp: true });
+
+    expect(queries).toHaveLength(2);
+    expect(queries[0]?.options.resume).toBe('prior-cli-uuid');
+    const writeUp = queries[1];
+    expect(writeUp?.options).not.toHaveProperty('resume');
+    expect(writeUp?.options).not.toHaveProperty('forkSession');
+    expect(writeUp?.inputs).toHaveLength(1);
+    const input = JSON.stringify(writeUp?.inputs[0]?.message.content);
+    expect(input).toContain('synthetic answered utterance');
+    expect(input).toContain('synthetic answered reply');
+    expect(input).not.toContain('synthetic silent utterance');
+  });
+
+  it('writeup: a silent-only home-assistant session starts no write-up', async () => {
+    const { fn, queries } = recordingQueries(() => Promise.resolve([resultMsg('synthetic-cli-uuid', '')]));
+    const memory = memoryStore();
+    const backend = new ClaudeCode(makeConfig({ queryFn: fn, memory }));
+    const backendWithCloseOptions: Pick<Backend, 'closeSession'> = backend;
+
+    await collect(await backend.converse({
+      sessionId: 'synthetic-session', text: 'synthetic silent utterance', meta: HOUSEHOLD_META,
+    }));
+    await collect(await backend.converse({
+      sessionId: 'synthetic-session', text: 'another silent utterance', meta: HOUSEHOLD_META,
+    }));
+    await backendWithCloseOptions.closeSession('synthetic-session', { writeUp: true });
+
+    expect(queries).toHaveLength(1);
+    expect(memory.index).not.toHaveBeenCalled();
+  });
+
+  it('writeup: a home-assistant write-up memory_save is not denied by the household allowlist while a home-assistant turn is current', async () => {
+    let signalWriteUpStarted: (() => void) | undefined;
+    const writeUpStarted = new Promise<void>((resolve) => { signalWriteUpStarted = resolve; });
+    let releaseWriteUp: (() => void) | undefined;
+    const writeUpGate = new Promise<void>((resolve) => { releaseWriteUp = resolve; });
+    const { fn, queries } = recordingQueries(async (queryIndex) => {
+      if (queryIndex === 1) {
+        signalWriteUpStarted?.();
+        await writeUpGate;
+      }
+      return [resultMsg('synthetic-cli-uuid', 'synthetic reply')];
+    });
+    const backend = new ClaudeCode(makeConfig({ queryFn: fn, memory: memoryStore() }));
+    const backendWithCloseOptions: Pick<Backend, 'closeSession'> = backend;
+    await collect(await backend.converse({
+      sessionId: 'synthetic-session', text: 'synthetic answered utterance', meta: HOUSEHOLD_META,
+    }));
+
+    const closing = backendWithCloseOptions.closeSession('synthetic-session', { writeUp: true });
+    try {
+      await writeUpStarted;
+      // A new home-assistant turn is current on the session while the write-up is pending.
+      const live = await backend.converse({
+        sessionId: 'synthetic-session', text: 'synthetic live turn', meta: HOUSEHOLD_META,
+      });
+      expect(householdDenial('home-assistant', 'mcp__mentat__memory_save')).toBeDefined();
+
+      const writeUp = queries[1]?.options;
+      if (writeUp?.canUseTool === undefined) throw new Error('write-up policy not wired');
+      const signal = new AbortController().signal;
+      const saveInput = { facts: ['synthetic new fact.'] };
+      await expect(writeUp.canUseTool('mcp__mentat__memory_save', saveInput, {
+        signal, toolUseID: 'writeup-save',
+      })).resolves.toMatchObject({ behavior: 'allow' });
+      const hooks = writeUp.hooks?.PreToolUse?.flatMap((group) => group.hooks) ?? [];
+      expect(hooks).toHaveLength(2);
+      for (const hook of hooks) {
+        await expect(hook({
+          hook_event_name: 'PreToolUse',
+          session_id: 'synthetic-session',
+          transcript_path: '/fixture/synthetic-session.jsonl',
+          cwd: '/fixture',
+          tool_name: 'mcp__mentat__memory_save',
+          tool_input: saveInput,
+          tool_use_id: 'writeup-save',
+        }, 'writeup-save', { signal })).resolves.not.toMatchObject({
+          hookSpecificOutput: { permissionDecision: 'deny' },
+        });
+      }
+      await collect(live);
+    } finally {
+      releaseWriteUp?.();
+      await closing;
+    }
+  });
+
+  it('writeup: another surface still starts the forked write-up with resume and forkSession', async () => {
+    const { fn, queries } = recordingQueries((queryIndex) => Promise.resolve(
+      queryIndex === 0
+        ? [resultMsg('synthetic-cli-uuid', 'synthetic reply')]
+        : [resultMsg('write-up-uuid', 'written')],
+    ));
+    const backend = new ClaudeCode(makeConfig({ queryFn: fn, memory: memoryStore() }));
+    const backendWithCloseOptions: Pick<Backend, 'closeSession'> = backend;
+    await collect(await backend.converse({
+      sessionId: 'synthetic-session', text: 'synthetic chat turn', meta: { surface: 'chat', user: 'josh' },
+    }));
+    await backendWithCloseOptions.closeSession('synthetic-session', { writeUp: true });
+
+    expect(queries).toHaveLength(2);
+    expect(queries[1]?.options).toMatchObject({ resume: 'synthetic-cli-uuid', forkSession: true });
+    expect(JSON.stringify(queries[1]?.inputs[0]?.message.content)).not.toContain('conversation-transcript');
   });
 });

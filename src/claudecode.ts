@@ -8,7 +8,7 @@ import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSyn
 import { join } from 'node:path';
 import process from 'node:process';
 
-import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { query, type HookCallback, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 
 import { AtCapacityError, type Backend, type Event, type Turn } from './backend.ts';
@@ -16,7 +16,13 @@ import { shouldDenyFileTool } from './file-guard.ts';
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { Translator } from './translate.ts';
-import { writeUpPrompt, writeUpToolDecision } from './writeup.ts';
+import {
+  answeredTurns,
+  writeUpPrompt,
+  writeUpToolDecision,
+  writeUpTranscriptPrompt,
+  type WriteUpTurn,
+} from './writeup.ts';
 
 /**
  * With no operator tool policy at all (neither allow nor disallow lists),
@@ -182,6 +188,8 @@ const SURFACE_SHAPE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const USER_SHAPE = /^[a-zA-Z0-9][a-zA-Z0-9_@.-]{0,63}$/;
 const DEFAULT_VOICE_MODEL = 'chatgpt/sol-fast';
 const OPUS_MODEL = 'claude-opus-5-5';
+/** The shared household speaker; its turns feed a transcript write-up, not a fork. */
+const HOUSEHOLD_SURFACE = 'home-assistant';
 
 function preloadMcpServers(servers: Options['mcpServers']): Options['mcpServers'] {
   if (servers === undefined) {
@@ -209,6 +217,45 @@ function surfaceContextLine(meta: Record<string, string> | undefined): string | 
   return user !== undefined && USER_SHAPE.test(user)
     ? `Session surface: ${surface} (user: ${user})`
     : `Session surface: ${surface}`;
+}
+
+/**
+ * The protected-files guard: denies file tools aimed at Mentat's own state. It
+ * is independent of any turn, so a write-up carries it without the household
+ * allowlist.
+ */
+function fileGuardHook(
+  config: ClaudeCodeConfig,
+  env: Record<string, string | undefined>,
+): HookCallback {
+  return (input) => {
+    if (input.hook_event_name !== 'PreToolUse') return Promise.resolve({});
+    const toolInput =
+      typeof input.tool_input === 'object' &&
+      input.tool_input !== null &&
+      !Array.isArray(input.tool_input)
+        ? input.tool_input as Record<string, unknown>
+        : {};
+    const denied = shouldDenyFileTool(input.tool_name, toolInput, {
+      ...(config.memoryDir !== undefined && { memoryDir: config.memoryDir }),
+      ...(config.recordDir !== undefined && { recordDir: config.recordDir }),
+      ...(env.HOME !== undefined && { home: env.HOME }),
+      cwd: input.cwd,
+      transcriptPath: input.transcript_path,
+      sessionId: input.session_id,
+    });
+    return Promise.resolve(
+      denied
+        ? {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: 'Access to protected Mentat files is denied.',
+            },
+          }
+        : {},
+    );
+  };
 }
 
 /**
@@ -270,34 +317,7 @@ export function buildOptions(
     hooks: {
       PreToolUse: [
         {
-          hooks: [(input) => {
-            if (input.hook_event_name !== 'PreToolUse') return Promise.resolve({});
-            const toolInput =
-              typeof input.tool_input === 'object' &&
-              input.tool_input !== null &&
-              !Array.isArray(input.tool_input)
-                ? input.tool_input as Record<string, unknown>
-                : {};
-            const denied = shouldDenyFileTool(input.tool_name, toolInput, {
-              ...(config.memoryDir !== undefined && { memoryDir: config.memoryDir }),
-              ...(config.recordDir !== undefined && { recordDir: config.recordDir }),
-              ...(env.HOME !== undefined && { home: env.HOME }),
-              cwd: input.cwd,
-              transcriptPath: input.transcript_path,
-              sessionId: input.session_id,
-            });
-            return Promise.resolve(
-              denied
-                ? {
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse',
-                      permissionDecision: 'deny',
-                      permissionDecisionReason: 'Access to protected Mentat files is denied.',
-                    },
-                  }
-                : {},
-            );
-          }, (input) => {
+          hooks: [fileGuardHook(config, env), (input) => {
             // Beside the file guard: the SDK approves some calls (allowedTools,
             // in-directory reads) without reaching canUseTool, and a PreToolUse
             // deny bypasses it. The active turn's meta decides, never spawnMeta.
@@ -552,6 +572,8 @@ interface Session {
   recorder: Recorder;
   options: Options;
   completedTurns: number;
+  /** Completed home-assistant turns, the write-up's only source for that surface. */
+  householdTurns: WriteUpTurn[];
   lastSurface?: string;
   lastResult?: { sessionId: string };
   writeUpTask?: Promise<void>;
@@ -785,6 +807,9 @@ export class ClaudeCode implements Backend {
             session.completedTurns += 1;
             session.lastResult = { sessionId: event.result.sessionId };
             this.recordResume(sessionId, event.result.sessionId);
+            if (turn.meta?.surface === HOUSEHOLD_SURFACE) {
+              session.householdTurns.push({ user: turn.text, reply: event.result.text });
+            }
           }
           yield event;
         }
@@ -857,12 +882,19 @@ export class ClaudeCode implements Backend {
     this.dropSession(sessionId, session);
   }
 
-  /** Runs a private, bounded summary turn on a fork of the completed session. */
+  /**
+   * Runs a private, bounded memory write-up. Every surface but home-assistant
+   * forks the completed conversation. A home-assistant session writes up from
+   * its answered turns as data alone: no resume, no fork, and no household
+   * allowlist, which would deny the write-up's memory tools.
+   */
   private async writeUp(sessionId: string, session: Session): Promise<void> {
     const memory = this.config.memory;
     const readTombstones = (): Promise<string> =>
       memory?.tombstones?.() ?? Promise.reject(new Error('memory tombstones unavailable'));
     const originalSessionId = session.lastResult?.sessionId;
+    const householdWriteUp = session.lastSurface === HOUSEHOLD_SURFACE;
+    const answered = answeredTurns(session.householdTurns);
     if (
       memory?.tombstones === undefined ||
       session.completedTurns === 0 ||
@@ -870,7 +902,8 @@ export class ClaudeCode implements Backend {
       originalSessionId === undefined ||
       originalSessionId === '' ||
       session.lastSurface === 'claude.ai' ||
-      session.lastSurface === 'claude_ai'
+      session.lastSurface === 'claude_ai' ||
+      (householdWriteUp && answered.length === 0)
     ) {
       return;
     }
@@ -883,10 +916,12 @@ export class ClaudeCode implements Backend {
         withTimeout(memory.index(), remaining(), 'memory write-up'),
         withTimeout(readTombstones(), remaining(), 'memory write-up'),
       ]);
+      // The base never carries the original session's resume; only a fork adds one back.
+      const base: Options = { ...session.options };
+      delete base.resume;
       const options: Options = {
-        ...session.options,
-        resume: originalSessionId,
-        forkSession: true,
+        ...base,
+        ...(!householdWriteUp && { resume: originalSessionId, forkSession: true }),
         canUseTool: async (toolName, input) => {
           let decision: ReturnType<typeof writeUpToolDecision>;
           try {
@@ -904,7 +939,9 @@ export class ClaudeCode implements Backend {
         hooks: {
           ...(session.options.hooks ?? {}),
           PreToolUse: [
-            ...(session.options.hooks?.PreToolUse ?? []),
+            ...(householdWriteUp
+              ? [{ hooks: [fileGuardHook(this.config, session.options.env ?? {})] }]
+              : (session.options.hooks?.PreToolUse ?? [])),
             {
               hooks: [async (input) => {
                 if (input.hook_event_name !== 'PreToolUse') return {};
@@ -937,7 +974,10 @@ export class ClaudeCode implements Backend {
           ],
         },
       };
-      handle = this.queryFn({ prompt: oneMessagePrompt(writeUpPrompt(index, tombstones)), options });
+      const prompt = householdWriteUp
+        ? writeUpTranscriptPrompt(index, tombstones, answered)
+        : writeUpPrompt(index, tombstones);
+      handle = this.queryFn({ prompt: oneMessagePrompt(prompt), options });
       const iterator = handle[Symbol.asyncIterator]();
       let metrics: WriteUpMetrics | undefined;
       for (;;) {
@@ -1144,6 +1184,7 @@ export class ClaudeCode implements Backend {
       recorder: makeRecorder(this.config.recordDir, sessionId, this.logger),
       options,
       completedTurns: 0,
+      householdTurns: [],
       dead: false,
       closed: false,
     };
