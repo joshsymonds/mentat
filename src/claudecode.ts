@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { AtCapacityError, type Backend, type Event, type Turn } from './backend.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
 import type { Logger } from './log.ts';
-import type { CallContext, PolicyFn, TurnContext } from './policy.ts';
+import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { Translator } from './translate.ts';
 import { writeUpPrompt, writeUpToolDecision } from './writeup.ts';
 
@@ -297,6 +297,29 @@ export function buildOptions(
                   }
                 : {},
             );
+          }, (input) => {
+            // Beside the file guard: the SDK approves some calls (allowedTools,
+            // in-directory reads) without reaching canUseTool, and a PreToolUse
+            // deny bypasses it. The active turn's meta decides, never spawnMeta.
+            if (input.hook_event_name !== 'PreToolUse') return Promise.resolve({});
+            const context = getContext();
+            const denial = householdDenial(context.meta.surface, input.tool_name);
+            if (denial === undefined) return Promise.resolve({});
+            config.logger.info('permission decision', {
+              tool: input.tool_name,
+              decision: 'deny',
+              reason: 'household allowlist',
+              session_id: context.sessionId,
+              surface: context.meta.surface ?? '',
+              user: context.meta.user ?? '',
+            });
+            return Promise.resolve({
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: denial,
+              },
+            });
           }],
         },
       ],

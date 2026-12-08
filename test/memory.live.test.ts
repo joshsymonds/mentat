@@ -16,7 +16,7 @@ import { ClaudeCode, type ClaudeCodeConfig } from '../src/claudecode.ts';
 import { nullLogger } from '../src/log.ts';
 import { MemoryStore } from '../src/memory.ts';
 import { PhoneBridge } from '../src/phone.ts';
-import { allowAllPolicy } from '../src/policy.ts';
+import { turnPolicy } from '../src/policy.ts';
 import { SessionTracker, createHandler } from '../src/server.ts';
 import type { Backend } from '../src/backend.ts';
 import type { PlacesDeps } from '../src/places.ts';
@@ -302,7 +302,7 @@ describe('memory live evidence', () => {
           model,
           maxBudgetUsd: 5,
           statePath,
-          policy: allowAllPolicy(nullLogger),
+          policy: turnPolicy(nullLogger),
           logger: nullLogger,
           systemPrompt: prompt,
           memory,
@@ -360,7 +360,7 @@ describe('memory live evidence', () => {
             bin,
             model,
             maxBudgetUsd: 5,
-            policy: allowAllPolicy(nullLogger),
+            policy: turnPolicy(nullLogger),
             logger: nullLogger,
             memoryDir,
             recordDir,

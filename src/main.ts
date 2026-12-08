@@ -11,7 +11,7 @@ import { startJanitor } from './janitor.ts';
 import { jsonLogger } from './log.ts';
 import { MemoryStore } from './memory.ts';
 import { PhoneBridge } from './phone.ts';
-import { allowAllPolicy } from './policy.ts';
+import { turnPolicy } from './policy.ts';
 import { SessionTracker, createHandler } from './server.ts';
 import { createTokenIssuer } from './voicetoken.ts';
 
@@ -25,7 +25,7 @@ try {
     : new MemoryStore({ dir: config.memoryDir, logger });
   const backend = new ClaudeCode({
     bin: config.bin,
-    policy: allowAllPolicy(logger),
+    policy: turnPolicy(logger),
     logger,
     maxSessions: config.maxSessions,
     ...(config.model !== undefined && { model: config.model }),
