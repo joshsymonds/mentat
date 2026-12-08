@@ -14,8 +14,8 @@ import {
   type ClaudeCodeConfig,
   type QueryFn,
 } from '../src/claudecode.ts';
-import { nullLogger } from '../src/log.ts';
-import { allowAllPolicy, type PolicyFn, type TurnContext } from '../src/policy.ts';
+import { nullLogger, type Logger } from '../src/log.ts';
+import { turnPolicy, type PolicyFn, type TurnContext } from '../src/policy.ts';
 
 // Minimal valid message shapes for orchestration tests (serialization,
 // capacity, abandonment). Protocol-shape fidelity is covered by the recorded
@@ -121,7 +121,7 @@ afterEach(() => {
 function makeConfig(overrides: Partial<ClaudeCodeConfig> = {}): ClaudeCodeConfig {
   return {
     bin: '/pinned/claude',
-    policy: allowAllPolicy(nullLogger),
+    policy: turnPolicy(nullLogger),
     logger: nullLogger,
     ...overrides,
   };
@@ -1261,6 +1261,100 @@ describe('policy seam', () => {
   });
 });
 
+describe('household allowlist PreToolUse hook', () => {
+  const cwd = '/fixture/household-cwd';
+  const denial =
+    "Read isn't available here: this is a shared household speaker, and that tool isn't available there.";
+
+  /** Invokes the household callback beside the file guard in the PreToolUse group. */
+  const householdHook = (
+    lines: { message: string; fields?: Record<string, unknown> }[],
+    getContext: () => TurnContext,
+    spawnMeta?: Record<string, string>,
+  ) => {
+    const logger: Logger = {
+      info: (message, fields) => {
+        lines.push({ message, ...(fields !== undefined && { fields }) });
+      },
+      warn: () => undefined,
+      error: () => undefined,
+    };
+    const options = buildOptions(makeConfig({ logger }), getContext, undefined, spawnMeta);
+    const hook = options.hooks?.PreToolUse?.[0]?.hooks[1];
+    if (hook === undefined) throw new Error('household PreToolUse hook not wired');
+    return (toolName: string, toolInput: Record<string, unknown>) =>
+      hook(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'household-session',
+          transcript_path: '/fixture/household-session.jsonl',
+          cwd,
+          tool_name: toolName,
+          tool_input: toolInput,
+          tool_use_id: 'household-tool',
+        },
+        'household-tool',
+        { signal: new AbortController().signal },
+      );
+  };
+
+  it('household: denies a home-assistant Read of a file inside the working directory', async () => {
+    const lines: { message: string; fields?: Record<string, unknown> }[] = [];
+    const invoke = householdHook(lines, () => ({
+      sessionId: 'household-session',
+      meta: { surface: 'home-assistant', user: 'josh' },
+    }));
+    await expect(invoke('Read', { file_path: `${cwd}/notes.md` })).resolves.toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: denial,
+      },
+    });
+    expect(lines).toEqual([
+      {
+        message: 'permission decision',
+        fields: {
+          tool: 'Read',
+          decision: 'deny',
+          reason: 'household allowlist',
+          session_id: 'household-session',
+          surface: 'home-assistant',
+          user: 'josh',
+        },
+      },
+    ]);
+  });
+
+  it('household: stays silent for allowlisted tools and on other surfaces', async () => {
+    const lines: { message: string; fields?: Record<string, unknown> }[] = [];
+    const home = householdHook(lines, () => ({
+      sessionId: 'household-session',
+      meta: { surface: 'home-assistant' },
+    }));
+    await expect(home('mcp__mentat__memory_read', {})).resolves.toEqual({});
+    await expect(home('mcp__shimmer__web_search', {})).resolves.toEqual({});
+    const chat = householdHook(lines, () => ({
+      sessionId: 'household-session',
+      meta: { surface: 'chat' },
+    }));
+    await expect(chat('Read', { file_path: `${cwd}/notes.md` })).resolves.toEqual({});
+    expect(lines).toEqual([]);
+  });
+
+  it('household: decides on the active turn surface, not the spawning turn surface', async () => {
+    const lines: { message: string; fields?: Record<string, unknown> }[] = [];
+    const invoke = householdHook(
+      lines,
+      () => ({ sessionId: 'household-session', meta: { surface: 'home-assistant' } }),
+      { surface: 'chat' },
+    );
+    await expect(invoke('Read', { file_path: `${cwd}/notes.md` })).resolves.toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    });
+  });
+});
+
 const END_CONVERSATION = 'mcp__mentat__end_conversation';
 const SPEAK_FIRST =
   'Speak your answer to the caller first. Call end_conversation by itself only after your final spoken answer; other tool results from this step have not been spoken yet.';
@@ -1559,7 +1653,7 @@ describe('idle memory write-up fork', () => {
   it('forks a completed conversation privately without changing its resume UUID or user stream', async () => {
     const calls: { options: Options; inputs: SDKUserMessage[] }[] = [];
     const lifecycle: string[] = [];
-    const policy = vi.fn(allowAllPolicy(nullLogger));
+    const policy = vi.fn(turnPolicy(nullLogger));
     const queryFn: QueryFn = ({ prompt, options }) => {
       const inputs: SDKUserMessage[] = [];
       const fork = (options as Options & { forkSession?: boolean }).forkSession === true;

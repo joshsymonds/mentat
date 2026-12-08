@@ -17,7 +17,7 @@ import { nullLogger, type Logger } from '../src/log.ts';
 import { MemoryStore } from '../src/memory.ts';
 import { parseMemoryRecord, type MemoryHeader } from '../src/memory-format.ts';
 import { PhoneBridge } from '../src/phone.ts';
-import { allowAllPolicy } from '../src/policy.ts';
+import { turnPolicy } from '../src/policy.ts';
 import { SessionTracker, createHandler } from '../src/server.ts';
 import type { Backend } from '../src/backend.ts';
 import type { PlacesDeps } from '../src/places.ts';
@@ -343,7 +343,7 @@ describe('synthetic memory write-up lifecycle', () => {
         model,
         maxBudgetUsd: 5,
         statePath,
-        policy: allowAllPolicy(nullLogger),
+        policy: turnPolicy(nullLogger),
         logger: capturingLogger(logs),
         systemPrompt: prompt,
         memory,

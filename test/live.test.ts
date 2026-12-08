@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import type { Event } from '../src/backend.ts';
 import { ClaudeCode, type ClaudeCodeConfig } from '../src/claudecode.ts';
 import { nullLogger } from '../src/log.ts';
-import { allowAllPolicy } from '../src/policy.ts';
+import { turnPolicy } from '../src/policy.ts';
 
 // Live smoke: one real conversation through the supervisor, resumed across a
 // simulated daemon restart. Needs a claude binary and spends a few cents at
@@ -25,7 +25,7 @@ function liveConfig(statePath: string): ClaudeCodeConfig {
     model: 'claude-haiku-4-5',
     maxBudgetUsd: 0.5,
     statePath,
-    policy: allowAllPolicy(nullLogger),
+    policy: turnPolicy(nullLogger),
     logger: nullLogger,
   };
 }

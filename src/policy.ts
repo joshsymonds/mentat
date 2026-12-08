@@ -33,12 +33,54 @@ export type PolicyFn = (
   call?: CallContext,
 ) => PolicyDecision | Promise<PolicyDecision>;
 
+/** The surface of turns from the shared household speaker (Home Assistant). */
+const HOUSEHOLD_SURFACE = 'home-assistant';
+
+const SHIMMER_SPOTIFY_TOOLS = [
+  'search_spotify',
+  'control_playback',
+  'get_currently_playing',
+  'get_playback_devices',
+  'add_to_queue',
+  'get_my_playlists',
+  'get_playlist',
+  'get_recently_played',
+  'get_tracks',
+  'create_playlist',
+].map((tool) => `mcp__shimmer__${tool}`);
+
+/** Exact tool names the household speaker may use; mcp__homeassistant__* is a prefix. */
+const HOUSEHOLD_TOOLS = new Set<string>([
+  'mcp__shimmer__web_search',
+  'mcp__mentat__memory_read',
+  'ToolSearch',
+  ...SHIMMER_SPOTIFY_TOOLS,
+]);
+
+function householdAllowed(toolName: string): boolean {
+  return HOUSEHOLD_TOOLS.has(toolName) || toolName.startsWith('mcp__homeassistant__');
+}
+
 /**
- * Allows every tool call, logging one structured decision line each — the
- * shipped default for a single-user daemon whose tool surface is read-mostly.
- * Tighten by replacing the PolicyFn, not by editing call sites.
+ * The household allowlist, as one pure check shared by the PolicyFn and the
+ * PreToolUse hook: the denial message when `surface` is the household speaker
+ * and `toolName` is not on its allowlist, undefined otherwise.
  */
-export function allowAllPolicy(logger: Logger): PolicyFn {
+export function householdDenial(surface: string | undefined, toolName: string): string | undefined {
+  if (surface !== HOUSEHOLD_SURFACE || householdAllowed(toolName)) {
+    return undefined;
+  }
+  return `${toolName} isn't available here: this is a shared household speaker, and that tool isn't available there.`;
+}
+
+/**
+ * Decides every tool call: the interpreter-mode, voice-only and end_conversation
+ * ordering rules, then the household allowlist on the home-assistant surface;
+ * anything else is allowed. Logs one structured decision line per call — the
+ * shipped default for a single-user daemon. Tighten by replacing the PolicyFn,
+ * not by editing call sites.
+ */
+export function turnPolicy(logger: Logger): PolicyFn {
   return (toolName, input, context, call) => {
     const surface = context.meta.surface ?? '';
     const user = context.meta.user ?? '';
@@ -91,6 +133,18 @@ export function allowAllPolicy(logger: Logger): PolicyFn {
         message:
           'Speak your answer to the caller first. Call end_conversation by itself only after your final spoken answer; other tool results from this step have not been spoken yet.',
       };
+    }
+    const householdMessage = householdDenial(context.meta.surface, toolName);
+    if (householdMessage !== undefined) {
+      logger.info('permission decision', {
+        tool: toolName,
+        decision: 'deny',
+        reason: 'household allowlist',
+        session_id: context.sessionId,
+        surface,
+        user,
+      });
+      return { behavior: 'deny', message: householdMessage };
     }
     logger.info('permission decision', {
       tool: toolName,

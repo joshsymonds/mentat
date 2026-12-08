@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { writeUpPrompt, writeUpToolDecision } from '../src/writeup.ts';
-import { allowAllPolicy } from '../src/policy.ts';
+import { turnPolicy } from '../src/policy.ts';
 import { nullLogger } from '../src/log.ts';
 import { MemoryStore } from '../src/memory.ts';
 
@@ -86,7 +86,7 @@ describe('write-up tool decision', () => {
   });
 
   it('leaves explicit normal-session saves outside the write-up decision', () => {
-    const policy = allowAllPolicy(nullLogger);
+    const policy = turnPolicy(nullLogger);
     expect(policy('mcp__mentat__memory_save', input, {
       sessionId: 'synthetic-session',
       meta: { surface: 'test' },
