@@ -475,6 +475,62 @@ describe('buildOptions isolation invariants', () => {
   });
 });
 
+describe('buildOptions mcp surface', () => {
+  const homeAssistant = {
+    type: 'http' as const,
+    url: 'http://127.0.0.1:8123/mcp_server/sse',
+    headers: { Authorization: 'Bearer fixture-home-assistant-token' },
+  };
+  const mcpServers = {
+    homeassistant: homeAssistant,
+    local: { type: 'stdio' as const, command: '/bin/mcp' },
+  };
+  const voiceGateway = { url: 'http://127.0.0.1:4100', callerKey: 'fixture-caller-key' };
+
+  function optionsFor(
+    spawnMeta?: Record<string, string>,
+    overrides: Partial<ClaudeCodeConfig> = {},
+  ): Options {
+    return buildOptions(
+      makeConfig({ mcpServers, ...overrides }),
+      () => ({ sessionId: 'mcp-session', meta: spawnMeta ?? {} }),
+      undefined,
+      spawnMeta,
+    );
+  }
+
+  it('mcp surface: attaches homeassistant always loaded to home-assistant sessions and leaves the other server unchanged', () => {
+    expect(optionsFor({ surface: 'home-assistant' }).mcpServers).toEqual({
+      homeassistant: { ...homeAssistant, alwaysLoad: true },
+      local: { type: 'stdio', command: '/bin/mcp' },
+    });
+  });
+
+  it('mcp surface: omits homeassistant from voice sessions and still preloads the other server', () => {
+    expect(optionsFor({ surface: 'voice' }, { voiceGateway }).mcpServers).toEqual({
+      local: { type: 'stdio', command: '/bin/mcp', alwaysLoad: true },
+    });
+  });
+
+  it('mcp surface: omits homeassistant from phone sessions and leaves the other server unchanged', () => {
+    expect(optionsFor({ surface: 'phone', user: 'josh' }).mcpServers).toEqual({
+      local: { type: 'stdio', command: '/bin/mcp' },
+    });
+  });
+
+  it('mcp surface: omits homeassistant from unlabelled sessions and leaves the other server unchanged', () => {
+    expect(optionsFor().mcpServers).toEqual({
+      local: { type: 'stdio', command: '/bin/mcp' },
+    });
+  });
+
+  it('mcp surface: sets no mcpServers when none are configured, even for home-assistant sessions', () => {
+    expect(optionsFor({ surface: 'home-assistant' }, { mcpServers: undefined })).not.toHaveProperty(
+      'mcpServers',
+    );
+  });
+});
+
 describe('buildChildEnv', () => {
   it('allowlists, never inherits', () => {
     const env = buildChildEnv(

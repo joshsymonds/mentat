@@ -191,6 +191,9 @@ const OPUS_MODEL = 'claude-opus-5-5';
 /** The shared household speaker; its turns feed a transcript write-up, not a fork. */
 const HOUSEHOLD_SURFACE = 'home-assistant';
 
+/** The operator-configured MCP server that exposes Home Assistant's own tools. */
+const HOME_ASSISTANT_MCP_SERVER = 'homeassistant';
+
 function preloadMcpServers(servers: Options['mcpServers']): Options['mcpServers'] {
   if (servers === undefined) {
     return undefined;
@@ -198,6 +201,28 @@ function preloadMcpServers(servers: Options['mcpServers']): Options['mcpServers'
   return Object.fromEntries(
     Object.entries(servers).map(([name, server]) => [name, { ...server, alwaysLoad: true }]),
   );
+}
+
+/**
+ * Scopes the configured MCP servers to one session's surface. The Home
+ * Assistant server is attached only to home-assistant sessions, always loaded
+ * so its tools exist at turn one. Voice preloads the remaining servers; every
+ * other server is passed exactly as configured.
+ */
+function sessionMcpServers(
+  servers: Options['mcpServers'],
+  surface: string | undefined,
+  preloadRest: boolean,
+): Options['mcpServers'] {
+  if (servers === undefined) {
+    return undefined;
+  }
+  const { [HOME_ASSISTANT_MCP_SERVER]: homeAssistant, ...others } = servers;
+  const scoped = preloadRest ? preloadMcpServers(others) : others;
+  if (homeAssistant === undefined || surface !== HOUSEHOLD_SURFACE) {
+    return scoped;
+  }
+  return { ...scoped, ...preloadMcpServers({ [HOME_ASSISTANT_MCP_SERVER]: homeAssistant }) };
 }
 
 /**
@@ -283,8 +308,11 @@ export function buildOptions(
   memoryIndex?: string,
 ): Options {
   const voiceGateway = spawnMeta?.surface === 'voice' ? config.voiceGateway : undefined;
-  const mcpServers =
-    voiceGateway !== undefined ? preloadMcpServers(config.mcpServers) : config.mcpServers;
+  const mcpServers = sessionMcpServers(
+    config.mcpServers,
+    spawnMeta?.surface,
+    voiceGateway !== undefined,
+  );
   const surfaceLine = surfaceContextLine(spawnMeta);
   const env = buildChildEnv(process.env, config.extraEnv ?? [], voiceGateway);
   if (spawnMeta?.surface === 'voice' && config.model === OPUS_MODEL) {
