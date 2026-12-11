@@ -881,6 +881,75 @@ describe('ClaudeCode turns', () => {
     expect(fake.optionsSeen[1]?.systemPrompt).toBe('be helpful');
   });
 
+  it('prefixes the room line on a home-assistant turn with an area', async () => {
+    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn }));
+    await collect(
+      await backend.converse({
+        sessionId: 's1',
+        text: 'lights on',
+        meta: { surface: 'home-assistant', area: 'Living Room' },
+      }),
+    );
+    expect(fake.inputs[0]?.message.content).toEqual([
+      { type: 'text', text: '[spoken in: Living Room]\nlights on' },
+    ]);
+  });
+
+  it('room line flattens control characters in the area', async () => {
+    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn }));
+    await collect(
+      await backend.converse({
+        sessionId: 's1',
+        text: 'lights on',
+        meta: { surface: 'home-assistant', area: 'Living\r\nRoom ' },
+      }),
+    );
+    expect(fake.inputs[0]?.message.content).toEqual([
+      { type: 'text', text: '[spoken in: Living  Room]\nlights on' },
+    ]);
+  });
+
+  it('room line sends no line for an area empty after cleanup', async () => {
+    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn }));
+    await collect(
+      await backend.converse({
+        sessionId: 's1',
+        text: 'lights on',
+        meta: { surface: 'home-assistant', area: ' \n\t ' },
+      }),
+    );
+    expect(fake.inputs[0]?.message.content).toEqual([{ type: 'text', text: 'lights on' }]);
+  });
+
+  it('room line sends the text unchanged for a home-assistant turn without area', async () => {
+    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn }));
+    await collect(
+      await backend.converse({
+        sessionId: 's1',
+        text: 'lights on',
+        meta: { surface: 'home-assistant' },
+      }),
+    );
+    expect(fake.inputs[0]?.message.content).toEqual([{ type: 'text', text: 'lights on' }]);
+  });
+
+  it('room line sends the text unchanged for a chat turn carrying an area', async () => {
+    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn }));
+    await collect(
+      await backend.converse({
+        sessionId: 's1',
+        text: 'lights on',
+        meta: { surface: 'chat', area: 'Living Room' },
+      }),
+    );
+    expect(fake.inputs[0]?.message.content).toEqual([{ type: 'text', text: 'lights on' }]);
+  });
+
   it('rejects surface context values that could carry prompt injection', async () => {
     // meta values come from loopback surfaces, but the system prompt is a
     // privileged channel: anything not shaped like a simple name stays out.
