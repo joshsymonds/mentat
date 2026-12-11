@@ -36,25 +36,11 @@ export type PolicyFn = (
 /** The surface of turns from the shared household speaker (Home Assistant). */
 const HOUSEHOLD_SURFACE = 'home-assistant';
 
-const SHIMMER_SPOTIFY_TOOLS = [
-  'search_spotify',
-  'control_playback',
-  'get_currently_playing',
-  'get_playback_devices',
-  'add_to_queue',
-  'get_my_playlists',
-  'get_playlist',
-  'get_recently_played',
-  'get_tracks',
-  'create_playlist',
-].map((tool) => `mcp__shimmer__${tool}`);
-
 /** Exact tool names the household speaker may use; mcp__homeassistant__* is a prefix. */
 const HOUSEHOLD_TOOLS = new Set<string>([
   'mcp__shimmer__web_search',
   'mcp__mentat__memory_read',
   'ToolSearch',
-  ...SHIMMER_SPOTIFY_TOOLS,
 ]);
 
 function householdAllowed(toolName: string): boolean {
