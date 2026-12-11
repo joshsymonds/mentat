@@ -245,6 +245,20 @@ function surfaceContextLine(meta: Record<string, string> | undefined): string | 
 }
 
 /**
+ * The room line a household turn carries in front of its text: where the
+ * speaker is, so the model can place "here" references. Control characters
+ * (CR/LF included) become spaces so the area cannot open a line of its own;
+ * an area empty after cleanup sends no line.
+ */
+function roomLine(meta: Record<string, string> | undefined): string | undefined {
+  if (meta?.surface !== HOUSEHOLD_SURFACE || meta.area === undefined) {
+    return undefined;
+  }
+  const area = meta.area.replace(/\p{Cc}/gu, ' ').trim();
+  return area === '' ? undefined : `[spoken in: ${area}]`;
+}
+
+/**
  * The protected-files guard: denies file tools aimed at Mentat's own state. It
  * is independent of any turn, so a write-up carries it without the household
  * allowlist.
@@ -780,7 +794,8 @@ export class ClaudeCode implements Backend {
       delete session.lastSurface;
     }
     session.toolUses.reset();
-    session.queue.push(userMessage(turn.text));
+    const room = roomLine(turn.meta);
+    session.queue.push(userMessage(room === undefined ? turn.text : `${room}\n${turn.text}`));
     return { session, release };
   }
 
