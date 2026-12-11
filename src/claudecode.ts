@@ -12,7 +12,7 @@ import { query, type HookCallback, type Options, type SDKUserMessage } from '@an
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
-import { AtCapacityError, type Backend, type Event, type Turn } from './backend.ts';
+import { AtCapacityError, type Backend, type Effort, type Event, type Turn } from './backend.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import type { Logger } from './log.ts';
@@ -63,6 +63,13 @@ const ABANDON_TIMEOUT_MS = 10_000;
  */
 const END_CONVERSATION_OBSERVE_TIMEOUT_MS = 2_000;
 const WRITE_UP_TIMEOUT_MS = 5 * 60 * 1_000;
+/** How long a prepared home-assistant session waits for the turn it was spawned for. */
+const PREPARE_TTL_MS = 60_000;
+/**
+ * The internal sessionId the prepared spawn runs under. Converse and the server
+ * both refuse an empty sessionId, so no conversation can ever collide with it.
+ */
+const PREPARED_KEY = '';
 
 /** The slice of the SDK's query() the backend consumes — injectable in tests. */
 interface QueryHandle extends AsyncIterable<unknown> {
@@ -74,6 +81,13 @@ export type QueryFn = (args: {
   prompt: AsyncIterable<SDKUserMessage>;
   options: Options;
 }) => QueryHandle;
+
+/** A house-speaker session to spawn ahead of its first turn. */
+interface PrepareRequest {
+  meta: Record<string, string>;
+  effort?: Effort;
+  model?: string;
+}
 
 export interface ClaudeCodeConfig {
   /** Absolute path to the claude binary. Required; no PATH fallback, no SDK
@@ -646,6 +660,17 @@ interface Session {
   closed: boolean;
 }
 
+/**
+ * The single prepared home-assistant session. `spawn` is the in-flight or
+ * finished spawn, so a slot whose spawn has not settled is the "spawning" state.
+ * `turn` carries the effort and model a house turn must match to adopt it.
+ */
+interface PreparedSlot {
+  turn: Turn;
+  spawn: Promise<Session>;
+  timer: NodeJS.Timeout;
+}
+
 function userMessage(text: string): SDKUserMessage {
   return {
     type: 'user',
@@ -749,6 +774,11 @@ export class ClaudeCode implements Backend {
    * is set), so a turn can resume a conversation whose child is gone.
    */
   private readonly resumable: Map<string, string>;
+  /**
+   * The prepared home-assistant session, held outside `sessions` so no turn's
+   * capacity, janitor expiry or closeSession ever sees it until a house turn adopts it.
+   */
+  private prepared: PreparedSlot | undefined;
 
   constructor(config: ClaudeCodeConfig) {
     if (config.bin === '') {
@@ -797,6 +827,50 @@ export class ClaudeCode implements Backend {
       release();
       return true;
     }
+  }
+
+  /**
+   * Spawns the house session that the next home-assistant turn is expected to
+   * need, without waiting for a turn. A no-op while a prepared session is held
+   * (a call during its spawn waits for that spawn), or when the live count is at
+   * maxSessions. Resolves once the spawn settles and rejects if the spawn fails.
+   */
+  async prepare(request: PrepareRequest): Promise<void> {
+    if (request.meta.surface !== HOUSEHOLD_SURFACE) {
+      throw new Error('claudecode: prepare requires the home-assistant surface');
+    }
+    const existing = this.prepared;
+    if (existing !== undefined) {
+      await existing.spawn.catch(() => undefined);
+      return;
+    }
+    const maxSessions = this.config.maxSessions ?? 0;
+    if (maxSessions > 0 && this.liveCountExcluding(PREPARED_KEY) >= maxSessions) {
+      return;
+    }
+    const turn: Turn = {
+      sessionId: PREPARED_KEY,
+      text: '',
+      meta: request.meta,
+      ...(request.effort !== undefined && { effort: request.effort }),
+      ...(request.model !== undefined && { model: request.model }),
+    };
+    // The slot is installed synchronously, before anything awaits, so a prepare
+    // or house turn arriving during the spawn finds this slot and never starts another.
+    const spawn = this.createSession(turn, true);
+    const slot: PreparedSlot = {
+      turn,
+      spawn,
+      timer: setTimeout(() => {
+        this.expirePrepared(slot);
+      }, PREPARE_TTL_MS),
+    };
+    slot.timer.unref();
+    this.prepared = slot;
+    void spawn.catch(() => {
+      this.forgetPrepared(slot);
+    });
+    await spawn;
   }
 
   /** Acquires the session's turn slot and sends the turn into the child. */
@@ -1155,6 +1229,10 @@ export class ClaudeCode implements Backend {
 
   async close(): Promise<void> {
     await Promise.allSettled([...this.starting.values()]);
+    const prepared = this.takePrepared();
+    if (prepared !== undefined) {
+      await this.endPrepared(prepared);
+    }
     for (const sessionId of [...this.sessions.keys()]) {
       await this.closeSession(sessionId);
     }
@@ -1178,7 +1256,7 @@ export class ClaudeCode implements Backend {
       return Promise.reject(new AtCapacityError());
     }
 
-    const pending = this.createSession(turn);
+    const pending = this.adoptOrCreate(turn);
     this.starting.set(sessionId, pending);
     void pending.then(
       () => {
@@ -1191,7 +1269,76 @@ export class ClaudeCode implements Backend {
     return pending;
   }
 
-  private async createSession(turn: Turn): Promise<Session> {
+  /**
+   * The session a turn starts on: the prepared home-assistant session when this
+   * turn can take it, else a fresh spawn. A prepared spawn still in flight is
+   * awaited rather than duplicated; if it fails, the turn spawns as it would have.
+   */
+  private adoptOrCreate(turn: Turn): Promise<Session> {
+    const slot = this.prepared;
+    if (slot === undefined || !this.adoptable(slot.turn, turn)) {
+      return this.createSession(turn);
+    }
+    this.takePrepared();
+    return slot.spawn.then(
+      (session) => this.adoptSession(turn.sessionId, session),
+      () => this.createSession(turn),
+    );
+  }
+
+  /**
+   * A house turn adopts the prepared session only when it is a home-assistant
+   * turn with no resumable conversation of its own and the same effort and model
+   * the prepared spawn was made with. The caller has already ruled out a live or
+   * starting session under this sessionId.
+   */
+  private adoptable(prepared: Turn, turn: Turn): boolean {
+    return turn.meta?.surface === HOUSEHOLD_SURFACE &&
+      !this.resumable.has(turn.sessionId) &&
+      turn.effort === prepared.effort &&
+      turn.model === prepared.model;
+  }
+
+  /** Registers an adopted session under the turn's sessionId, recording under that id. */
+  private adoptSession(sessionId: string, session: Session): Session {
+    session.recorder = makeRecorder(this.config.recordDir, sessionId, this.logger);
+    this.sessions.set(sessionId, session);
+    return session;
+  }
+
+  /** Empties the prepared slot, clearing its expiry, and returns what it held. */
+  private takePrepared(): PreparedSlot | undefined {
+    const slot = this.prepared;
+    if (slot !== undefined) {
+      clearTimeout(slot.timer);
+      this.prepared = undefined;
+    }
+    return slot;
+  }
+
+  /** A prepared spawn that failed empties the slot, so the next turn spawns as usual. */
+  private forgetPrepared(slot: PreparedSlot): void {
+    if (this.prepared === slot) {
+      this.takePrepared();
+    }
+  }
+
+  /** The expiry timer fired: the slot was never taken, so close it without a write-up. */
+  private expirePrepared(slot: PreparedSlot): void {
+    this.takePrepared();
+    this.logger.info('claudecode: prepared session closed unadopted');
+    void this.endPrepared(slot);
+  }
+
+  /** Ends a prepared session. A spawn that failed has nothing to end. */
+  private async endPrepared(slot: PreparedSlot): Promise<void> {
+    const session = await slot.spawn.catch(() => undefined);
+    if (session !== undefined) {
+      this.dropSession(PREPARED_KEY, session, true);
+    }
+  }
+
+  private async createSession(turn: Turn, prepared = false): Promise<Session> {
     const sessionId = turn.sessionId;
     const queue = new AsyncQueue<SDKUserMessage>();
     const context: Session['context'] = { current: null };
@@ -1254,14 +1401,17 @@ export class ClaudeCode implements Backend {
       mutex: new Mutex(),
       context,
       toolUses,
-      recorder: makeRecorder(this.config.recordDir, sessionId, this.logger),
+      // A prepared session has no conversation yet; adoption attaches its recorder.
+      recorder: prepared ? NULL_RECORDER : makeRecorder(this.config.recordDir, sessionId, this.logger),
       options,
       completedTurns: 0,
       householdTurns: [],
       dead: false,
       closed: false,
     };
-    this.sessions.set(sessionId, session);
+    if (!prepared) {
+      this.sessions.set(sessionId, session);
+    }
     return session;
   }
 

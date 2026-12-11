@@ -23,12 +23,16 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .const import CONF_BASE_URL, SESSION_PREFIX, TURN_EFFORT, TURN_META
 from .followup import FollowupTracker, decide_continue, media_player_active
 from .meta import build_turn_meta, resolve_satellite
+from .prepare import send_prepare
 from .reply import silent_result
 from .stream import LineSplitter, TurnError, wire_line_to_delta
 
 # A turn legitimately runs for minutes while the daemon uses tools; only the
 # connect and the gap between chunks are bounded.
 TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=600)
+
+# Prepare is advisory: a daemon that cannot answer within seconds is not worth waiting for.
+PREPARE_TIMEOUT = aiohttp.ClientTimeout(total=5)
 
 
 async def async_setup_entry(
@@ -63,6 +67,16 @@ class MentatConversationEntity(
     def supported_languages(self) -> list[str] | Literal["*"]:
         """Return a list of supported languages."""
         return MATCH_ALL
+
+    async def async_prepare(self, language: str | None = None) -> None:
+        """Ask the daemon to spawn the house session before the household speaks."""
+        session = aiohttp_client.async_get_clientsession(self.hass)
+
+        async def post(url: str, body: dict[str, object]) -> int:
+            async with session.post(url, json=body, timeout=PREPARE_TIMEOUT) as response:
+                return response.status
+
+        await send_prepare(post, self._base_url, TURN_META, TURN_EFFORT)
 
     async def _async_handle_message(
         self,
