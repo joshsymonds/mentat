@@ -9,10 +9,12 @@ import { join } from 'node:path';
 import process from 'node:process';
 
 import { query, type HookCallback, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
 import { AtCapacityError, type Backend, type Event, type Turn } from './backend.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
+import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { Translator } from './translate.ts';
@@ -110,6 +112,8 @@ export interface ClaudeCodeConfig {
   logger: Logger;
   /** Test seam; production uses the real SDK. */
   queryFn?: QueryFn;
+  /** Test seam for the home-assistant MCP prompt fetch; production uses globalThis.fetch. */
+  fetch?: FetchLike;
 }
 
 /**
@@ -190,6 +194,20 @@ const DEFAULT_VOICE_MODEL = 'chatgpt/sol-fast';
 const OPUS_MODEL = 'claude-opus-5-5';
 /** The shared household speaker; its turns feed a transcript write-up, not a fork. */
 const HOUSEHOLD_SURFACE = 'home-assistant';
+/** The configured MCP server whose prompt a household session carries. */
+const HA_SERVER_NAME = 'homeassistant';
+
+/**
+ * Home Assistant's own prompt as the final system-prompt section. The surface
+ * rules above it win wherever the two differ.
+ */
+function haReferenceSection(prompt: string): string {
+  return [
+    'Home Assistant tool reference',
+    "The following is Home Assistant's own reference for its tools. Where it differs from the surface rules above, those rules take precedence.",
+    prompt,
+  ].join('\n\n');
+}
 
 /** The operator-configured MCP server that exposes Home Assistant's own tools. */
 const HOME_ASSISTANT_MCP_SERVER = 'homeassistant';
@@ -312,6 +330,9 @@ function fileGuardHook(
  * callContextFor resolves what the session's stream showed before a tool_use
  * id; voice end_conversation checks wait on it so the policy can refuse a
  * hang-up that would skip speaking an earlier tool's result.
+ *
+ * haPrompt is Home Assistant's fetched MCP prompt; a non-empty one ends the
+ * system prompt as a reference section.
  */
 export function buildOptions(
   config: ClaudeCodeConfig,
@@ -320,6 +341,7 @@ export function buildOptions(
   spawnMeta?: Record<string, string>,
   callContextFor?: (toolUseID: string) => Promise<CallContext | undefined>,
   memoryIndex?: string,
+  haPrompt?: string,
 ): Options {
   const voiceGateway = spawnMeta?.surface === 'voice' ? config.voiceGateway : undefined;
   const mcpServers = sessionMcpServers(
@@ -340,6 +362,7 @@ export function buildOptions(
         ...(memoryIndex !== undefined
           ? [`Everyday memory index:\n${memoryIndex === '' ? 'No everyday memories yet.' : memoryIndex}`]
           : []),
+        ...(haPrompt !== undefined && haPrompt !== '' ? [haReferenceSection(haPrompt)] : []),
       ].filter((line): line is string => line !== undefined).join('\n\n');
   return {
     settingSources: [],
@@ -716,6 +739,7 @@ export class ClaudeCode implements Backend {
   private readonly config: ClaudeCodeConfig;
   private readonly logger: Logger;
   private readonly queryFn: QueryFn;
+  private readonly httpFetch: FetchLike;
   private readonly sessions = new Map<string, Session>();
   private readonly starting = new Map<string, Promise<Session>>();
   private readonly closing = new Set<string>();
@@ -733,6 +757,7 @@ export class ClaudeCode implements Backend {
     this.config = config;
     this.logger = config.logger;
     this.queryFn = config.queryFn ?? (({ prompt, options }) => query({ prompt, options }));
+    this.httpFetch = config.fetch ?? ((input: string | URL, init?: RequestInit) => globalThis.fetch(input, init));
     this.resumable = loadResumable(config.statePath);
   }
 
@@ -1181,6 +1206,9 @@ export class ClaudeCode implements Backend {
       ...(turn.model !== undefined && { model: turn.model }),
       ...(isVoice && { model: this.config.voiceModel ?? DEFAULT_VOICE_MODEL }),
     };
+    // The home-assistant reference loads beside the memory index: both are
+    // spawn-time reads, and neither waits on the other.
+    const haPromptLoad = this.haPromptFor(turn);
     let memoryIndex: string | undefined;
     if (this.config.memory !== undefined && this.config.systemPrompt !== undefined) {
       try {
@@ -1192,6 +1220,7 @@ export class ClaudeCode implements Backend {
         });
       }
     }
+    const haPrompt = await haPromptLoad;
     const toolUses = new ToolUseOrder();
     const options = buildOptions(
       config,
@@ -1214,6 +1243,7 @@ export class ClaudeCode implements Backend {
         return { followsUnspokenTool };
       },
       memoryIndex,
+      haPrompt,
     );
     const handle = this.queryFn({ prompt: queue, options });
     const session: Session = {
@@ -1233,6 +1263,26 @@ export class ClaudeCode implements Backend {
     };
     this.sessions.set(sessionId, session);
     return session;
+  }
+
+  /**
+   * The home-assistant session's MCP prompt, fetched once at spawn. Other
+   * surfaces, and a daemon without the homeassistant server, never fetch.
+   * Never rejects: fetchHaPrompt logs its own failures.
+   */
+  private haPromptFor(turn: Turn): Promise<string | undefined> {
+    const server = this.config.mcpServers?.[HA_SERVER_NAME];
+    if (turn.meta?.surface !== HOUSEHOLD_SURFACE || server === undefined) {
+      return Promise.resolve(undefined);
+    }
+    return fetchHaPrompt({
+      server,
+      env: process.env,
+      fetch: this.httpFetch,
+      timeoutMs: HA_PROMPT_TIMEOUT_MS,
+      logger: this.logger,
+      sessionId: turn.sessionId,
+    });
   }
 
   /** Live children, ignoring the session being replaced/respawned. */
