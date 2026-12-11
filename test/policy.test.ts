@@ -208,16 +208,6 @@ describe('turnPolicy household allowlist', () => {
   const allowedTools = [
     'mcp__homeassistant__HassTurnOn',
     'mcp__shimmer__web_search',
-    'mcp__shimmer__search_spotify',
-    'mcp__shimmer__control_playback',
-    'mcp__shimmer__get_currently_playing',
-    'mcp__shimmer__get_playback_devices',
-    'mcp__shimmer__add_to_queue',
-    'mcp__shimmer__get_my_playlists',
-    'mcp__shimmer__get_playlist',
-    'mcp__shimmer__get_recently_played',
-    'mcp__shimmer__get_tracks',
-    'mcp__shimmer__create_playlist',
     'mcp__mentat__memory_read',
     'ToolSearch',
   ];
@@ -230,12 +220,22 @@ describe('turnPolicy household allowlist', () => {
     'mcp__mentat__memory_forget',
     'Read',
     'mcp__shimmer__get_portfolio',
+    'mcp__shimmer__search_spotify',
+    'mcp__shimmer__control_playback',
+    'mcp__shimmer__get_currently_playing',
+    'mcp__shimmer__get_playback_devices',
+    'mcp__shimmer__add_to_queue',
+    'mcp__shimmer__get_my_playlists',
+    'mcp__shimmer__get_playlist',
+    'mcp__shimmer__get_recently_played',
+    'mcp__shimmer__get_tracks',
+    'mcp__shimmer__create_playlist',
     'an_unknown_tool',
   ];
   const householdMessage = (tool: string): string =>
     `${tool} isn't available here: this is a shared household speaker, and that tool isn't available there.`;
 
-  it('household turns allow the Home Assistant, music, everyday memory and ToolSearch tools', async () => {
+  it('household turns allow the Home Assistant, web search, everyday memory and ToolSearch tools', async () => {
     const policy = turnPolicy(nullLogger);
     for (const tool of allowedTools) {
       const decision = await policy(tool, { x: 1 }, household);
