@@ -21,6 +21,9 @@ import { errorLine, toWireLine } from './wire.ts';
 /** An utterance is tiny; this only stops unbounded request bodies. */
 const MAX_REQUEST_BYTES = 1 << 20;
 
+/** The only surface a prepared session may serve: the household speaker. */
+const HOUSEHOLD_SURFACE = 'home-assistant';
+
 /**
  * Per-session activity for idle expiry. A session with a turn in flight is
  * never expired: it is skipped in the scan and re-checked at claim time, so a
@@ -100,6 +103,15 @@ export function createHandler(
       // killing every live session over one bad request.
       handleConversation(backend, tracker, logger, req, res).catch((error: unknown) => {
         logger.error('conversation handler failed', { error: String(error) });
+        if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/prepare') {
+      handlePrepare(backend, logger, req, res).catch((error: unknown) => {
+        logger.error('prepare handler failed', { error: String(error) });
         if (!res.destroyed) {
           res.destroy();
         }
@@ -263,6 +275,31 @@ async function readTurnRequest(
     fail(res, 400, 'session_id and text are required');
     return undefined;
   }
+  const options = readSpawnOptions(record, res);
+  if (options === undefined) {
+    return undefined;
+  }
+  const meta = parseMeta(record.meta);
+  return {
+    sessionId,
+    text,
+    ...(meta !== undefined && { meta }),
+    ...options,
+  };
+}
+
+/** The effort and model a turn or prepare request may fix for its session's spawn. */
+interface SpawnOptions {
+  effort?: Effort;
+  model?: string;
+}
+
+/** Validates the optional effort and model, writing the failure response itself
+ * (and returning undefined) when either is malformed. */
+function readSpawnOptions(
+  record: Record<string, unknown>,
+  res: ServerResponse,
+): SpawnOptions | undefined {
   const effort = record.effort;
   if (effort !== undefined && (typeof effort !== 'string' || !EFFORT_LEVELS.has(effort))) {
     fail(res, 400, 'effort must be one of low|medium|high|xhigh|max');
@@ -273,14 +310,56 @@ async function readTurnRequest(
     fail(res, 400, 'model must be a short model alias or id');
     return undefined;
   }
-  const meta = parseMeta(record.meta);
   return {
-    sessionId,
-    text,
-    ...(meta !== undefined && { meta }),
     ...(effort !== undefined && { effort: effort as Effort }),
     ...(model !== undefined && { model }),
   };
+}
+
+/** A backend that can spawn a house session ahead of its first turn. */
+interface SessionPreparer {
+  prepare(request: { meta: Record<string, string>; effort?: Effort; model?: string }): Promise<void>;
+}
+
+/**
+ * Answers POST /v1/prepare: asks the backend to spawn the house session ahead
+ * of the household's next turn. The response is 202 without waiting for the
+ * spawn; a failed spawn is logged, and the next turn spawns on demand.
+ */
+async function handlePrepare(
+  backend: Backend,
+  logger: Logger,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const prepare = (backend as Backend & Partial<SessionPreparer>).prepare;
+  if (prepare === undefined) {
+    fail(res, 404, 'not found');
+    return;
+  }
+  const body = await readJsonBody(req, res);
+  if (body === undefined) {
+    return; // response already written (or the client is gone)
+  }
+  if (body === null || typeof body !== 'object') {
+    fail(res, 400, 'invalid JSON body');
+    return;
+  }
+  const record = body as Record<string, unknown>;
+  const meta = parseMeta(record.meta);
+  if (meta?.surface !== HOUSEHOLD_SURFACE) {
+    fail(res, 400, 'meta.surface must be home-assistant');
+    return;
+  }
+  const options = readSpawnOptions(record, res);
+  if (options === undefined) {
+    return;
+  }
+  prepare.call(backend, { meta, ...options }).catch((error: unknown) => {
+    logger.error('session prepare failed', { error: String(error) });
+  });
+  res.writeHead(202);
+  res.end();
 }
 
 // The call context in the body only colours the greeting, so a body that is

@@ -56,6 +56,15 @@ npm start
 `POST /v1/conversation` with `{"session_id","text","meta"}` streams the turn as
 NDJSON; `GET /healthz` reports liveness. See `src/config.ts` for the full surface.
 
+`POST /v1/prepare` with `{"meta","effort","model"}` spawns the house session ahead
+of the household's next turn and answers `202` without waiting for the spawn. Only
+`meta.surface` `home-assistant` is accepted (`400` otherwise); a backend without it
+answers `404`. The prepared session is held apart from `MENTAT_MAX_SESSIONS`: it is a
+no-op while one is already prepared or spawning, or while live sessions are at the
+cap. The next home-assistant turn with no conversation of its own and the same
+effort and model adopts it; a prepared session still unadopted after 60 s closes
+with no memory write-up.
+
 ## Operational notes
 
 - The conversation API has no authentication; mentatd refuses a non-loopback

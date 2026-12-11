@@ -673,3 +673,78 @@ describe('SessionTracker idle expiry', () => {
     expect(tracker.expireIdle(30_000)).toEqual([]);
   });
 });
+
+/** A backend that can prepare a house session; spawn decides how each prepare settles. */
+class PreparingBackend extends FakeBackend {
+  readonly prepares: unknown[] = [];
+  private readonly spawn: () => Promise<void>;
+
+  constructor(spawn: () => Promise<void> = () => Promise.resolve()) {
+    super(() => []);
+    this.spawn = spawn;
+  }
+
+  prepare(request: unknown): Promise<void> {
+    this.prepares.push(request);
+    return this.spawn();
+  }
+}
+
+async function postPrepare(base: string, body: unknown): Promise<Response> {
+  return fetch(`${base}/v1/prepare`, {
+    method: 'POST',
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+describe('POST /v1/prepare', () => {
+  const HOUSE = { surface: 'home-assistant', user: 'josh' };
+
+  it('prepare answers 202 with the house meta, effort and model, without waiting for the spawn', async () => {
+    const backend = new PreparingBackend(() => new Promise<void>(() => undefined));
+    const base = await serve(backend);
+    const res = await postPrepare(base, { meta: HOUSE, effort: 'low', model: 'claude-haiku-4-5' });
+    expect(res.status).toBe(202);
+    expect(backend.prepares).toEqual([{ meta: HOUSE, effort: 'low', model: 'claude-haiku-4-5' }]);
+  });
+
+  it('prepare passes a house request with no effort or model through without them', async () => {
+    const backend = new PreparingBackend();
+    const base = await serve(backend);
+    expect((await postPrepare(base, { meta: HOUSE })).status).toBe(202);
+    expect(backend.prepares).toEqual([{ meta: HOUSE }]);
+  });
+
+  it('prepare rejects a body that is not a home-assistant request with 400 and spawns nothing', async () => {
+    const backend = new PreparingBackend();
+    const base = await serve(backend);
+    for (const body of [{ meta: { surface: 'chat' } }, { effort: 'low' }, 'not json']) {
+      expect((await postPrepare(base, body)).status).toBe(400);
+    }
+    expect(backend.prepares).toHaveLength(0);
+  });
+
+  it('prepare validates effort and model exactly as the turn route does', async () => {
+    const backend = new PreparingBackend();
+    const base = await serve(backend);
+    expect((await postPrepare(base, { meta: HOUSE, effort: 'turbo' })).status).toBe(400);
+    expect((await postPrepare(base, { meta: HOUSE, model: 'not a model' })).status).toBe(400);
+    expect(backend.prepares).toHaveLength(0);
+  });
+
+  it('prepare answers 404 when the backend has no prepare capability', async () => {
+    const base = await serve(new FakeBackend(() => []));
+    expect((await postPrepare(base, { meta: HOUSE })).status).toBe(404);
+  });
+
+  it('prepare logs a failed spawn and still answers 202', async () => {
+    const backend = new PreparingBackend(() => Promise.reject(new Error('synthetic spawn failure')));
+    const error = vi.fn();
+    const logger: Logger = { ...nullLogger, error };
+    const base = await serve(backend, new SessionTracker(), undefined, logger);
+    expect((await postPrepare(base, { meta: HOUSE })).status).toBe(202);
+    expect(error).toHaveBeenCalledWith('session prepare failed', {
+      error: 'Error: synthetic spawn failure',
+    });
+  });
+});
