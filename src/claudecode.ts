@@ -17,6 +17,7 @@ import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
+import { monotonicClock, TurnTiming } from './timing.ts';
 import { Translator } from './translate.ts';
 import {
   answeredTurns,
@@ -128,6 +129,8 @@ export interface ClaudeCodeConfig {
   queryFn?: QueryFn;
   /** Test seam for the home-assistant MCP prompt fetch; production uses globalThis.fetch. */
   fetch?: FetchLike;
+  /** Millisecond clock for per-turn timing; defaults to a monotonic clock. Test seam. */
+  now?: () => number;
 }
 
 /**
@@ -765,6 +768,7 @@ export class ClaudeCode implements Backend {
   private readonly logger: Logger;
   private readonly queryFn: QueryFn;
   private readonly httpFetch: FetchLike;
+  private readonly now: () => number;
   private readonly sessions = new Map<string, Session>();
   private readonly starting = new Map<string, Promise<Session>>();
   private readonly closing = new Set<string>();
@@ -788,15 +792,39 @@ export class ClaudeCode implements Backend {
     this.logger = config.logger;
     this.queryFn = config.queryFn ?? (({ prompt, options }) => query({ prompt, options }));
     this.httpFetch = config.fetch ?? ((input: string | URL, init?: RequestInit) => globalThis.fetch(input, init));
+    this.now = config.now ?? monotonicClock;
     this.resumable = loadResumable(config.statePath);
   }
 
   async converse(turn: Turn): Promise<AsyncIterable<Event>> {
-    if (turn.sessionId === '') {
-      throw new Error('claudecode: turn requires a sessionId');
+    const timing = new TurnTiming(this.now, turn);
+    try {
+      if (turn.sessionId === '') {
+        throw new Error('claudecode: turn requires a sessionId');
+      }
+      const { session, release } = await this.startTurn(turn, timing);
+      return this.loggedTurn(timing, this.streamTurn(turn, session, release, false, timing));
+    } catch (error) {
+      this.logger.info('turn timing', timing.summary(String(error)));
+      throw error;
     }
-    const { session, release } = await this.startTurn(turn);
-    return this.streamTurn(turn, session, release, false);
+  }
+
+  /**
+   * Logs the turn's timing line once its stream ends, whether it completed,
+   * failed or was left early. A child-died respawn runs inside the same stream,
+   * so the turn still yields one line.
+   */
+  private async *loggedTurn(timing: TurnTiming, events: AsyncGenerator<Event>): AsyncGenerator<Event> {
+    let failure: string | undefined;
+    try {
+      yield* events;
+    } catch (error) {
+      failure = String(error);
+      throw error;
+    } finally {
+      this.logger.info('turn timing', timing.summary(failure));
+    }
   }
 
   /** Starts the voice child at token time without queuing a synthetic turn. */
@@ -874,8 +902,11 @@ export class ClaudeCode implements Backend {
   }
 
   /** Acquires the session's turn slot and sends the turn into the child. */
-  private async startTurn(turn: Turn): Promise<{ session: Session; release: () => void }> {
-    const session = await this.sessionFor(turn);
+  private async startTurn(
+    turn: Turn,
+    timing: TurnTiming,
+  ): Promise<{ session: Session; release: () => void }> {
+    const session = await this.sessionFor(turn, timing);
     const release = await session.mutex.acquire();
     // The session may have died while this turn waited on the previous one;
     // respawn rather than reading a dead iterator.
@@ -884,7 +915,7 @@ export class ClaudeCode implements Backend {
       if (session.closed) {
         throw new Error('claudecode: session closed during turn start');
       }
-      return this.startTurn(turn);
+      return this.startTurn(turn, timing);
     }
     session.context.current = { sessionId: turn.sessionId, meta: turn.meta ?? {} };
     if (turn.meta?.surface !== undefined) {
@@ -895,6 +926,7 @@ export class ClaudeCode implements Backend {
     session.toolUses.reset();
     const room = roomLine(turn.meta);
     session.queue.push(userMessage(room === undefined ? turn.text : `${room}\n${turn.text}`));
+    timing.markReady();
     return { session, release };
   }
 
@@ -903,6 +935,7 @@ export class ClaudeCode implements Backend {
     session: Session,
     release: () => void,
     retried: boolean,
+    timing: TurnTiming,
   ): AsyncGenerator<Event> {
     const sessionId = turn.sessionId;
     const aborted = abortPromise(turn.signal);
@@ -934,13 +967,14 @@ export class ClaudeCode implements Backend {
               session_id: sessionId,
             });
             release();
-            const restarted = await this.startTurn(turn);
-            yield* this.streamTurn(turn, restarted.session, restarted.release, true);
+            const restarted = await this.startTurn(turn, timing);
+            yield* this.streamTurn(turn, restarted.session, restarted.release, true, timing);
             return;
           }
           throw new Error('claudecode: session ended mid-turn');
         }
         messagesRead += 1;
+        timing.observe(next.value);
         session.recorder.write(next.value);
         session.toolUses.observe(next.value);
         for (const event of this.translateAndLog(sessionId, session, next.value)) {
@@ -1238,17 +1272,19 @@ export class ClaudeCode implements Backend {
     }
   }
 
-  private sessionFor(turn: Turn): Promise<Session> {
+  private sessionFor(turn: Turn, timing?: TurnTiming): Promise<Session> {
     const sessionId = turn.sessionId;
     if (this.closing.has(sessionId)) {
       return Promise.reject(new Error('claudecode: session is closing'));
     }
     const existing = this.sessions.get(sessionId);
     if (existing !== undefined && !existing.dead) {
+      timing?.setOrigin('live');
       return Promise.resolve(existing);
     }
     const starting = this.starting.get(sessionId);
     if (starting !== undefined) {
+      timing?.setOrigin('live');
       return starting;
     }
     const maxSessions = this.config.maxSessions ?? 0;
@@ -1256,7 +1292,7 @@ export class ClaudeCode implements Backend {
       return Promise.reject(new AtCapacityError());
     }
 
-    const pending = this.adoptOrCreate(turn);
+    const pending = this.adoptOrCreate(turn, timing);
     this.starting.set(sessionId, pending);
     void pending.then(
       () => {
@@ -1274,15 +1310,20 @@ export class ClaudeCode implements Backend {
    * turn can take it, else a fresh spawn. A prepared spawn still in flight is
    * awaited rather than duplicated; if it fails, the turn spawns as it would have.
    */
-  private adoptOrCreate(turn: Turn): Promise<Session> {
+  private adoptOrCreate(turn: Turn, timing?: TurnTiming): Promise<Session> {
     const slot = this.prepared;
     if (slot === undefined || !this.adoptable(slot.turn, turn)) {
+      timing?.setOrigin('spawned');
       return this.createSession(turn);
     }
     this.takePrepared();
+    timing?.setOrigin('prepared');
     return slot.spawn.then(
       (session) => this.adoptSession(turn.sessionId, session),
-      () => this.createSession(turn),
+      () => {
+        timing?.setOrigin('spawned');
+        return this.createSession(turn);
+      },
     );
   }
 
