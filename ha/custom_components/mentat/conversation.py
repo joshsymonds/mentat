@@ -138,13 +138,14 @@ class MentatConversationEntity(
         result = conversation.async_get_result_from_chat_log(user_input, chat_log)
         result.continue_conversation = decide_continue(
             "".join(spoken),
+            user_input.text,
             chat_log.conversation_id,
             self._followups,
             media_player_active(
                 satellite,
                 entities.entities.values(),
                 devices,
-                lambda eid: (s.state if (s := self.hass.states.get(eid)) else None),
+                self.hass.states.get,
             ),
         )
         return result

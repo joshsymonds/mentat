@@ -1,33 +1,58 @@
 """Whether a finished Home Assistant turn keeps the microphone open for a follow-up.
 
 No Home Assistant imports — the registries and states are injected as duck-typed
-lookups (the same method names HA's registries expose), so ha/tests/test_followup.py
-runs this offline with stdlib unittest against fakes.
+lookups (the same method names HA's registries and states expose), so
+ha/tests/test_followup.py runs this offline with stdlib unittest against fakes.
 
-The decision is: continue when the reply asks a question, this turn is not itself
-the follow-up of a continued turn in the same conversation, and no media player in
-the satellite's area is playing. A continued turn starts a 120 s window; a turn that
-arrives inside it is the follow-up and consumes the window.
+The decision follows Google and Alexa: after any non-empty reply the microphone
+stays open for one follow-up, for 45 s, unless the household's utterance is a
+dismissal ("thanks", "stop", "never mind", ...), or a media player in the
+satellite's area is playing (a TV that is not off counts too). A continued turn
+starts the 45 s window; a turn that arrives inside it is the follow-up and
+consumes the window.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Protocol
 
-WINDOW_SECONDS = 120.0
+WINDOW_SECONDS = 45.0
 
-# The suffixes HA's ChatLog.continue_conversation treats as a question.
-QUESTION_SUFFIXES = ("?", ";", "？")
+# Whole-utterance dismissals, compared after _normalize. "That's all." and
+# "thats all" are the same utterance once the punctuation is gone.
+DISMISSALS = (
+    "thanks",
+    "thank you",
+    "stop",
+    "never mind",
+    "nevermind",
+    "thats all",
+    "thats it",
+    "cancel",
+    "no thanks",
+)
 
-# Media states that mean something is audible or about to be.
-ACTIVE_MEDIA_STATES = frozenset({"on", "playing", "paused", "buffering"})
+# A media player in one of these states is audible, or about to be.
+PLAYING_STATES = frozenset({"playing", "buffering"})
+
+# A TV blocks in any state except these: off, on standby, or not reachable.
+TV_IDLE_STATES = frozenset({"off", "standby", "unavailable", "unknown"})
 
 
-def ends_in_question(text: str) -> bool:
-    """True when the reply, ignoring surrounding whitespace, ends in a question mark."""
-    return text.strip().endswith(QUESTION_SUFFIXES)
+def _normalize(text: str) -> str:
+    """Lowercase, drop every character that is not a letter, digit or space, and collapse spaces."""
+    kept = "".join(char for char in text.lower() if char.isalnum() or char.isspace())
+    return " ".join(kept.split())
+
+
+_NORMALIZED_DISMISSALS = frozenset(_normalize(dismissal) for dismissal in DISMISSALS)
+
+
+def is_dismissal(utterance: str) -> bool:
+    """True when the whole utterance is one of DISMISSALS, ignoring case and punctuation."""
+    return _normalize(utterance) in _NORMALIZED_DISMISSALS
 
 
 class Satellite(Protocol):
@@ -58,11 +83,21 @@ class DeviceRegistry(Protocol):
     def async_get(self, device_id: str) -> DeviceEntry | None: ...
 
 
+class MediaState(Protocol):
+    """The part of HA's State object the media check reads."""
+
+    @property
+    def state(self) -> str: ...
+
+    @property
+    def attributes(self) -> Mapping[str, object]: ...
+
+
 class FollowupTracker:
     """Remembers which conversations were continued, for one window each.
 
     Every method first prunes entries older than WINDOW_SECONDS, so the record
-    stays bounded by the turns of the last two minutes.
+    stays bounded by the turns of the last 45 seconds.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -101,12 +136,16 @@ def media_player_active(
     satellite: Satellite,
     entries: Iterable[RegistryEntry],
     devices: DeviceRegistry,
-    state_of: Callable[[str], str | None],
+    state_of: Callable[[str], MediaState | None],
 ) -> bool:
-    """True when a media player in the satellite's area is on, playing, paused or buffering.
+    """True when a media player in the satellite's area would talk over a follow-up.
 
-    The satellite's own device is skipped, so its speaker does not block its own
-    follow-up. Without an area there is nothing to check, so the answer is False.
+    A player blocks when it is playing or buffering, or when it is a TV
+    (attributes device_class 'tv') in any state but off, standby, unavailable or
+    unknown. A receiver or speaker that is on, idle or paused does not block. The
+    satellite's own device is skipped, so its speaker does not block its own
+    follow-up. A player with no state does not block. Without an area there is
+    nothing to check, so the answer is False.
     """
     if not satellite.area_id:
         return False
@@ -117,24 +156,40 @@ def media_player_active(
             continue
         if not _in_area(entry, satellite.area_id, devices):
             continue
-        if state_of(entry.entity_id) in ACTIVE_MEDIA_STATES:
+        if _blocks(state_of(entry.entity_id)):
             return True
     return False
 
 
+def _blocks(media: MediaState | None) -> bool:
+    if media is None:
+        return False
+    if media.state in PLAYING_STATES:
+        return True
+    return media.attributes.get("device_class") == "tv" and media.state not in TV_IDLE_STATES
+
+
 def decide_continue(
     reply: str,
+    utterance: str,
     conversation_id: str,
     tracker: FollowupTracker,
     media_active: bool,
 ) -> bool:
     """Whether the turn's result keeps the conversation open; records it when it does.
 
-    The follow-up check runs on every turn, even a statement, so a turn inside the
-    window always consumes it.
+    A non-empty reply keeps the conversation open unless this turn is itself the
+    follow-up of a continued result, the utterance is a dismissal, or media is
+    playing in the room. The follow-up check runs on every turn, even a dismissal,
+    so a turn inside the window always consumes it.
     """
     followup = tracker.is_followup(conversation_id)
-    keep_open = ends_in_question(reply) and not followup and not media_active
+    keep_open = (
+        reply.strip() != ""
+        and not followup
+        and not is_dismissal(utterance)
+        and not media_active
+    )
     if keep_open:
         tracker.record(conversation_id)
     return keep_open
