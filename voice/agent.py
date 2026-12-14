@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import wave
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
@@ -32,6 +33,7 @@ from livekit.agents.voice import SpeechHandle, io, room_io
 from livekit.agents.voice.transcription import TranscriptSynchronizer
 from livekit.plugins import elevenlabs, silero
 
+from house_rooms import phone_job
 from preconnect import PreConnectRoomIO
 from request import (
     END_CONVERSATION_TOOL,
@@ -1211,6 +1213,9 @@ def enable_early_captions(output: io.AgentOutput) -> TranscriptSynchronizer:
 
 async def entrypoint(ctx: JobContext) -> None:
     """Serve one room until mentatd or the close policy ends it."""
+    if not phone_job(ctx.job.room.name, sys.argv[1:]):
+        ctx.shutdown(reason="unsupported voice room")
+        return
     scribe_commits = ScribeCommitController()
     scribe_commits.start()
     stt = build_stt(

@@ -18,6 +18,8 @@
     root = ../voice;
     fileset = lib.fileset.unions [
       ../voice/agent.py
+      ../voice/house_rooms.py
+      ../voice/house_contract.py
       ../voice/persona.md
       ../voice/preconnect.py
       ../voice/request.py
