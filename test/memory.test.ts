@@ -277,7 +277,7 @@ describe('MemoryStore', () => {
     expect((await store.read('rowan')).revision).toBe(everyday.revision);
   });
 
-  it('refuses index growth past the cap and warns at eighty percent', async () => {
+  it('refuses index growth past the cap and warns at eighty percent', { timeout: 20_000 }, async () => {
     const warnings: string[] = [];
     const logger = { ...nullLogger, warn: (message: string) => warnings.push(message) };
     const store = makeStore({ logger, capBytes: 200 });

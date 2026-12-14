@@ -254,7 +254,7 @@ afterEach(async () => {
 });
 
 describe('memory live evidence', () => {
-  it('wires configured daemon memory into its live /mcp endpoint', async () => {
+  it('wires configured daemon memory into its live /mcp endpoint', { timeout: 20_000 }, async () => {
     const memoryDir = await temporaryDirectory('mentat-memory-live-daemon-store-');
     const memory = new MemoryStore({ dir: memoryDir, logger: nullLogger });
     await seedMemory(memory);

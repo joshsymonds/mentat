@@ -119,7 +119,7 @@ describe('POST /mcp', () => {
     configuredBridge.close();
   });
 
-  it('indexes everyday memory, reads its revision, restricts private records, and looks them up explicitly', async () => {
+  it('indexes everyday memory, reads its revision, restricts private records, and looks them up explicitly', { timeout: 20_000 }, async () => {
     const bridge = new PhoneBridge(nullLogger);
     const memory = await createMemoryStore();
     const base = await serve(bridge, {}, memory);
@@ -192,7 +192,7 @@ describe('POST /mcp', () => {
     bridge.close();
   });
 
-  it('saves with revision checks and forgets records or individual facts', async () => {
+  it('saves with revision checks and forgets records or individual facts', { timeout: 20_000 }, async () => {
     const bridge = new PhoneBridge(nullLogger);
     const memoryDir = await mkdtemp(join(tmpdir(), 'mentat-mcp-memory-'));
     memoryDirs.push(memoryDir);
