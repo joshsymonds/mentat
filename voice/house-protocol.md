@@ -1,7 +1,7 @@
 # Household audio v1
 
-House token issuance, worker admission and internal conversation dispatch are
-disabled. There is no household HTTP endpoint or running transport here.
+Household issuance and validation are local library calls only. Worker
+duplex and internal conversation dispatch remain disabled. There is no household HTTP endpoint or running transport here.
 The Android issuer and public conversation and prepare routes are unchanged.
 The reserved-session predicate describes a future guard and grants no access.
 Existing tailnet trust assumptions still apply.
@@ -117,6 +117,53 @@ progress = Progress(active.interaction_id, active.response_id, 1)
 transition(active, progress, state=session, clock=clock)
 session.teardown(Teardown(active.interaction_id))
 ```
+
+## One approved join
+
+Run both blocks in the same voice-env Python session from the repository root.
+The issuer example uses ephemeral credentials. Supply a dedicated LiveKit API
+key and secret (at least 32 bytes) separately from phone credentials in a real
+integration. Only the trusted local start handler may choose WAKE or PHYSICAL
+after explicit approval and resolve the binding from trusted configuration.
+
+```python
+import secrets
+from voice.house_rooms import ApprovedStart, HouseRooms, Participant
+
+now = 1000
+rooms = HouseRooms("example-house", secrets.token_bytes(64), lambda: now)
+grant = rooms.issue(ApprovedStart.PHYSICAL, "sat-1", "device-1", "Kitchen")
+```
+
+The receiver uses the same trusted registry. Here we simulate the observed
+room, sole remote participant and data sender. A future receiver must obtain
+these independently from LiveKit and the original signed grant through trusted
+local coordination. Participant attributes alone cannot establish admission.
+
+```python
+from voice.house_contract import Admission, Approval
+
+identity = grant.identity
+room = identity.room
+attrs = Admission(identity, room, identity.participant, Approval.HOUSEHOLD).projection()
+peer = Participant(identity.participant, "example-sid", attrs)
+membership = rooms.admit(room, grant.token, [peer])
+admission = membership.check(room, [peer], peer.sid)
+assert admission.projection()["surface"] == "home-assistant"
+membership.close()
+```
+
+Use Unix seconds for the clock. Each HS256 grant joins one room for a
+single admission attempt within 60 seconds. Losing the registry loses all
+pending approvals. The lifetime limits joining. For the active interaction,
+serialize callbacks and call check on every membership, metadata and
+attribute change and before processing each data item with its actual sender
+SID. Stop on rejection and close on teardown. Keep credentials, grants and
+audio out of logs. Only the validated projection belongs at the server seam.
+
+The phone worker checks the assigned job room before audio setup. Production
+accepts only android- rooms. Explicit connect --room must match the assigned
+room and cannot select a reserved household room.
 
 ## Spoken profiles
 

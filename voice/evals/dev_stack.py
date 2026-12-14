@@ -1810,6 +1810,7 @@ class DevStack:
         )
         voice_files = [
             "agent.py", "persona.md", "preconnect.py", "request.py", "stream.py", "voices.py",
+            "house_rooms.py", "house_contract.py",
             "caller.py",
         ]
         self._run(

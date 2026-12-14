@@ -96,6 +96,7 @@ ssh ultraviolet sudo systemctl stop mentat-voice
 ### 1. Stage the branch files on ultraviolet
 
 The deployed worker needs `agent.py`, `persona.md`, `request.py`, `stream.py`,
+`house_rooms.py`, `house_contract.py`, `preconnect.py`, `voices.py`,
 and `assets/earcon.wav`. Copy them to a private scratch directory with a
 writable home for plugin caches. Use `mktemp -d` rather than a predictable
 path.
@@ -103,7 +104,7 @@ path.
 ```sh
 DEV_DIR=$(ssh ultraviolet 'mktemp -d /tmp/mentat-voice-dev.XXXXXX')
 ssh ultraviolet "mkdir -p $DEV_DIR/assets $DEV_DIR/home/cache"
-scp voice/agent.py voice/persona.md voice/request.py voice/stream.py voice/caller.py ultraviolet:$DEV_DIR/
+scp voice/agent.py voice/persona.md voice/request.py voice/stream.py voice/house_rooms.py voice/house_contract.py voice/preconnect.py voice/voices.py voice/caller.py ultraviolet:$DEV_DIR/
 scp voice/assets/earcon.wav ultraviolet:$DEV_DIR/assets/
 ```
 
