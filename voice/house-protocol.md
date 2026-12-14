@@ -32,14 +32,25 @@ This projection carries neither a token nor a personal user. It is descriptive,
 never proof of admission. Internal dispatch pairs trusted admission with text.
 Each turn retains household authority. No conversation or permission is inherited
 from a phone. Injected issuer clocks and grant expiry use Unix seconds.
-Response elapsed times use injected monotonic seconds.
+Response clocks use injected monotonic seconds.
 
 ## Direction and lifecycle
 
 These are logical Python envelopes. Every event includes version house-v1 and
 interaction_id. Reject unknown versions, stale IDs and unexpected directions.
-The adapter makes a Routing decision before forwarding microphone data. Local
-handling and rejection stay local. Only delegate allows a worker turn.
+Use one serialized Session per independently verified Admission. Mic frames
+can continue during playback and correction. The adapter submits each Final
+with a strictly increasing nonnegative utterance number and its exact text.
+A newer final supersedes pending routing and fences the previous response.
+
+HA gets first refusal on each final. Report its outcome once with the same
+Final. Only Local.UNHANDLED produces a Dispatch containing trusted admission,
+final and response identity. Local.HANDLED, Local.UNCERTAIN and unknown status
+consume the decision locally. Report missing feedback as UNCERTAIN. A coarse
+Routing(DELEGATE) in the shared example alone cannot authorize dispatch.
+Reject stale and repeated decisions. Consume the opportunity before sending.
+A missing action result stays uncertain even after cancellation. Never replay
+a dispatch. Record a completed result once, independently of audio playback.
 
 * Mic goes from adapter to worker. Speaker goes from worker to adapter with a
   fresh response_id UUID per response, shared by all its frames.
@@ -50,12 +61,17 @@ handling and rejection stay local. Only delegate allows a worker turn.
   and out-of-order frames.
 * Progress returns from adapter to worker for the response_id. played_samples
   counts the contiguous prefix confirmed by the sink, monotonically and no
-  further than sent audio. None means uncertain. Queuing, delivery and time
-  estimates cannot confirm playback or what anyone heard.
+  further than sent audio. Missing feedback starts as None. Report lost feedback as None while
+  retaining the last confirmed lower bound. Queuing, delivery and time
+  estimates cannot confirm playback or what anyone heard. Generated text, caption
+  previews and worker cancellation supply no sink evidence either.
 * Either side can Cancel a response_id on interruption. Stop generation, flush
   queued sound and ignore late frames for that response. Teardown from either
   side ends the entire interaction, invalidates pending responses and releases
-  resources. State transitions are disabled until implemented.
+  resources. Repeated teardown is harmless, including before any response.
+  Keep completed results. Reject all further work on this interaction.
+  Generation and sink operations are endpoint responsibilities beyond this
+  offline model.
 
 Sample rates below the API are illustrative. The probe must establish hardware
 rates, frame sizes, buffering, latency, cancellation and sink reporting limits.
@@ -63,24 +79,43 @@ rates, frame sizes, buffering, latency, cancellation and sink reporting limits.
 ## Offline examples
 
 From the repository root run `./voice/house_contract.py` to print the synthetic
-projection. The adapter example constructs one delegated microphone frame.
+projection. Run both Python blocks together. The adapter supplies synthetic
+audio and an explicit HA outcome for the final.
 
 ```python
 from voice.house_contract import adapter_example
+from voice.house_responses import Final, Local
+
 identity, mic, routing = adapter_example()
+final = Final(identity.interaction_id, 0, "What is for dinner?")
+status = Local.UNHANDLED
 ```
 
-The worker example consumes those values with a separate synthetic expectation.
-It produces one speaker frame. Neither example issues a grant.
+The worker uses a separate synthetic expectation. The shared helper supplies
+an example speaker frame for the round trip. Only emit it after dispatch.
+The adapter then confirms one sample and ends the interaction.
 
 ```python
 from uuid import UUID
-from voice.house_contract import Interaction, worker_example
+from voice.house_contract import Interaction, Progress, Teardown, worker_example
+from voice.house_responses import Session, transition
+
 expected = Interaction(UUID("11111111-1111-4111-8111-111111111111"),
                        "sat-1", "device-1", "Kitchen")
 admission, speaker = worker_example(identity, mic, routing, expected)
-assert speaker.interaction_id == mic.interaction_id
-print(admission.projection())
+session = Session(admission)
+session.receive(mic)
+session.receive(final)
+def clock():
+    return 0.0
+
+dispatch = session.route(final, status, clock=clock, new_id=lambda: speaker.response_id)
+assert dispatch is not None
+active = dispatch.response
+transition(active, speaker, state=session, clock=clock)
+progress = Progress(active.interaction_id, active.response_id, 1)
+transition(active, progress, state=session, clock=clock)
+session.teardown(Teardown(active.interaction_id))
 ```
 
 ## Spoken profiles
