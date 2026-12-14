@@ -151,7 +151,7 @@ class AgentSourceContractTest(unittest.TestCase):
             ast.dump(scribe, include_attributes=False),
             ast.dump(expected_scribe, include_attributes=False),
         )
-        self.assertIn('STT_MODEL = "scribe_v2_realtime"', source)
+        self.assertIn('STT_MODEL = "scribe_v3_live"', source)
         self.assertNotIn("openai", source)
         self.assertNotIn("OPENAI_API_KEY", source)
         default_voice = next(
@@ -195,8 +195,8 @@ class AgentSourceContractTest(unittest.TestCase):
             ast.dump(tts_call, include_attributes=False),
             ast.dump(expected_tts, include_attributes=False),
         )
-        self.assertIn('TTS_VOICE = "21m00Tcm4TlvDq8ikWAM"', source)
-        self.assertIn("Rachel", (Path(__file__).resolve().parents[1] / "README.md").read_text())
+        self.assertIn('TTS_VOICE = "sEvGe9OwdHzYMnAxOHZM"', source)
+        self.assertIn("Mike Mills - Natural Conversations", (Path(__file__).resolve().parents[1] / "README.md").read_text())
         self.assertIn("MENTAT_VOICE_TTS_VOICE", (Path(__file__).resolve().parents[1] / "README.md").read_text())
         self.assertNotIn("inference.", source)
         self.assertNotIn("websocket", source.lower())
@@ -1782,11 +1782,11 @@ class AgentSourceContractTest(unittest.TestCase):
         )
         self.assertEqual(
             ast.unparse(turn_handling),
-            "{'turn_detection': MultilingualModel(), "
+            "{'turn_detection': TurnDetector(version='v1-mini'), "
             "'endpointing': {'min_delay': 0.5, 'max_delay': 3.0}}",
         )
         self.assertIn(
-            "from livekit.plugins.turn_detector.multilingual import MultilingualModel",
+            "from livekit.agents.inference import TurnDetector",
             source,
         )
         self.assertNotIn("turn_detector.MultilingualModel", source)

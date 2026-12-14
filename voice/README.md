@@ -1,25 +1,30 @@
 # Voice surface
 
-The voice worker joins a LiveKit room and runs a single cascade: ElevenLabs
-Scribe v2 realtime transcription with local Silero and semantic turn detection
-captures each user turn, the
-worker posts it to mentatd, and ElevenLabs v4 Turbo speaks the daemon's text
-stream verbatim as it arrives, using per-sentence HTTP synthesis. There is no
-local LLM reply or second voice. Interruptions stop speech and close the
-in-flight backend response; an end-conversation result closes after the
-goodbye, while follow-ups keep the room open. RoomIO starts before the LiveKit
-connection so speech around the opening chime is captured, and the worker does
-not greet on connect.
+The worker joins a LiveKit room and transcribes speech with ElevenLabs
+Scribe v3 Live. Silero detects speech locally and LiveKit’s v1-mini model
+decides when the speaker has finished. The worker sends each user turn to mentatd
+and speaks the reply verbatim using ElevenLabs v4 Turbo, one sentence per HTTP
+request. Interruptions stop speech and close the in-flight backend response.
+An end-conversation result closes the room after the goodbye. Follow-ups keep
+the room open. RoomIO starts before the connection to capture speech around
+the opening chime. The worker waits for the caller to speak first.
+
+The phone displays each caption as the worker generates text. The worker
+separately tracks estimated playout with LiveKit. After an interruption,
+the next prompt identifies the estimated cutoff, even if the phone already
+displayed more text. Device and Bluetooth latency can shift the actual cutoff.
 
 The worker reads `ELEVENLABS_API_KEY` from its environment for both
-transcription and speech. Scribe commits a transcript after 1 s of silence;
-the local turn detector decides when the turn ends but waits for that commit,
+transcription and speech. Scribe commits a transcript after 1 s of silence.
+The local turn detector decides when the turn ends but waits for that commit,
 so the window must outlast ordinary mid-sentence pauses.
 Scribe keeps English as its primary language, and a Spanish or interpreter
 voice mode adds that language alongside it. The live eval caller still uses
 `OPENAI_API_KEY` from the same secrets file to synthesize and check speech.
-`MENTAT_VOICE_TTS_VOICE` selects the ElevenLabs voice ID; when unset, it uses
-Rachel (`21m00Tcm4TlvDq8ikWAM`), an ElevenLabs premade voice.
+`MENTAT_VOICE_TTS_VOICE` selects the ElevenLabs voice ID. The default is
+Mike Mills - Natural Conversations (`sEvGe9OwdHzYMnAxOHZM`), a Voice Library voice.
+Add it to the ElevenLabs account before starting the worker, or select another
+available voice.
 
 The daemon owns memory, systems, lookups, and actions. The worker runs beside
 mentatd and reaches it over loopback.
@@ -129,7 +134,7 @@ ssh ultraviolet sudo env DEV_DIR="$DEV_DIR" DEV_ROOM="$DEV_ROOM" \
 ```
 
 Confirm startup with `ssh ultraviolet sudo grep -E 'starting worker|job-' $DEV_DIR/agent.log`.
-The LiveKit Agents 1.8.1 `connect --room <name>` mode still exists, behind a
+The LiveKit Agents 1.9.2 `connect --room <name>` mode still exists, behind a
 deprecation warning. Use a unique room name for every test.
 
 ### 3. Mint a join token and join from a browser

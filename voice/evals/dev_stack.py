@@ -609,7 +609,7 @@ import importlib
 for module in (
     "aiohttp", "livekit.api", "livekit.rtc",
     "livekit.plugins.elevenlabs", "livekit.plugins.silero",
-    "livekit.plugins.turn_detector",
+    "livekit.local_inference",
 ):
     try:
         importlib.import_module(module)

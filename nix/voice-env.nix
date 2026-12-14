@@ -1,6 +1,6 @@
 # Python environment for the LiveKit voice agent.
 #
-# livekit-agents 1.8.x and most of the LiveKit Python family are either absent
+# livekit-agents 1.9.x and most of the LiveKit Python family are either absent
 # from nixpkgs or pinned older than the agent line accepts, so they are built
 # here from upstream wheels. The OpenTelemetry family and OpenAI client are here
 # for the same reason. Everything else comes from nixpkgs.
@@ -12,54 +12,14 @@
 { pkgs }:
 
 let
+  # livekit-api 2 requires newer JWT and HTTP dependencies. Keep aiohttp
+  # and its transitive dependencies on the same multidict build.
   py = pkgs.python3Packages;
+  livekitPy = py.overrideScope (_: _: {
+    inherit multidict pyjwt;
+  });
 
-  turnDetectorModelRevision = "v0.4.1-intl";
-  turnDetectorModelCommit = "87e35fcb1e60a569bea70346191c4886ea92e281";
-  turnDetectorEnglishModelRevision = "v1.2.2-en";
-  turnDetectorEnglishModelCommit = "ebcab0c09c2b62d926e92180d364df3aaae68a09";
-  turnDetectorModelFile = commit: name: hash: pkgs.fetchurl {
-    url = "https://huggingface.co/livekit/turn-detector/resolve/${commit}/${name}";
-    inherit hash;
-  };
-  turnDetectorModelFiles = [
-    { name = "added_tokens.json"; hash = "sha256-WLVLvjb8dS95okonHvZqCggwBUtN+tlL3nV9hRloBgs="; }
-    { name = "config.json"; hash = "sha256-zhc5WaBK9+CjIZz5fucMxGNflycu6IXo/IVb3mASx4c="; }
-    { name = "languages.json"; hash = "sha256-BaFuEeQoIXMzHb8UBiQEjlgacnukXDYb7TXjAUrWgYc="; }
-    { name = "merges.txt"; hash = "sha256-iDHk8aBERxNA98CoPXvXEwaluGfpX9hw900MUwipBNU="; }
-    { name = "onnx/model_q8.onnx"; hash = "sha256-vSwwd2iCE4odlaB/rdwTdW/ho1vvYyNQXxEk/KNJvJw="; }
-    { name = "special_tokens_map.json"; hash = "sha256-doYudlJmuFqpRZdn4zy68Tlw8yeg6I0cZYRsLd06Hs0="; }
-    { name = "tokenizer.json"; hash = "sha256-nFrgDmAriGDL14S6gqiqFOj+7OxpLnB2WQ0BTXt/2vo="; }
-    { name = "tokenizer_config.json"; hash = "sha256-g99shhBsfzMplbPEVrxqQkzEbuNIv04K4bVBDGP0OT8="; }
-    { name = "vocab.json"; hash = "sha256-yhDX6fs+0YV13R4neiV5wW0QjjLydDloSvoOELFECRA="; }
-  ];
-  turnDetectorEnglishModelFiles = [
-    { name = "added_tokens.json"; hash = "sha256-gxw+tCvLjdPrRK2qQyH7cMdxyFZ99kSgJ/GXBpiaMBU="; }
-    { name = "config.json"; hash = "sha256-MNKKIZtlrt9gJrJM/p4PfkRbIN5Gn5BT8hh5ndxkQG4="; }
-    { name = "languages.json"; hash = "sha256-lz1RNjRPagmZVAOGvC9cJFIJBgQsNJyrfcbtRkEe5oE="; }
-    { name = "merges.txt"; hash = "sha256-C1Toqk5T1Tg+LkvGNaVrQ/lkf3sTgy1dns2PgtrE9RA="; }
-    { name = "onnx/model_q8.onnx"; hash = "sha256-/daVqZvaARVfsLXOcdNMuf05AsYkltt6bCx73qwxCsc="; }
-    { name = "special_tokens_map.json"; hash = "sha256-DC0lzahERhC73vALBN+JMzK1bZdzdE4zmdvXuPetqHc="; }
-    { name = "tokenizer.json"; hash = "sha256-bw3EsTBrGxfaRrVbaWyPVLp8sFobkdxSb9FD8x6IL8s="; }
-    { name = "tokenizer_config.json"; hash = "sha256-05YHX7h0pTRM4T2/zcDn+2RgXGdrR/+NmC4r5GinXiA="; }
-    { name = "vocab.json"; hash = "sha256-grhAEuOt1NAdEroURCAm5JuMu66tH3ns89kZeE+C3Hk="; }
-  ];
-  turnDetectorModel = pkgs.runCommand "livekit-turn-detector-models" { } ''
-    cache="$out/hub/models--livekit--turn-detector"
-    snapshot="$cache/snapshots/${turnDetectorModelCommit}"
-    englishSnapshot="$cache/snapshots/${turnDetectorEnglishModelCommit}"
-    mkdir -p "$snapshot" "$englishSnapshot" "$cache/refs"
-    printf '%s' "${turnDetectorModelCommit}" > "$cache/refs/${turnDetectorModelRevision}"
-    printf '%s' "${turnDetectorEnglishModelCommit}" > "$cache/refs/${turnDetectorEnglishModelRevision}"
-    ${builtins.concatStringsSep "\n" (map (asset: ''
-      install -D "${turnDetectorModelFile turnDetectorModelCommit asset.name asset.hash}" "$snapshot/${asset.name}"
-    '') turnDetectorModelFiles)}
-    ${builtins.concatStringsSep "\n" (map (asset: ''
-      install -D "${turnDetectorModelFile turnDetectorEnglishModelCommit asset.name asset.hash}" "$englishSnapshot/${asset.name}"
-    '') turnDetectorEnglishModelFiles)}
-  '';
-
-  # Two of the wheels below are cp314 ABI-tagged. Nothing downstream would
+  # Several wheels below are cp314 ABI-tagged. Nothing downstream would
   # explain a bare ImportError if nixpkgs' default interpreter moved, so say it
   # here instead.
   pythonVersionOk =
@@ -112,20 +72,63 @@ let
     buildInputs = [ pkgs.stdenv.cc.cc.lib ];
   };
 
+  multidict = wheelPackage (nativeWheel // {
+    pname = "multidict";
+    wheelName = "multidict";
+    version = "6.9.1";
+    hash = "sha256-tpZRcyxkr7aR5QzcM4fK4wXg7v+IBP4+POIDh2SUkyo=";
+    python = "cp314";
+    abi = "cp314";
+    platform = "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64";
+  });
+
+  pyjwt = wheelPackage {
+    pname = "pyjwt";
+    wheelName = "pyjwt";
+    version = "2.15.1";
+    hash = "sha256-QtWdYx93aKECimTH/1gam/dRmATa+R/FtsVuMO7F4ZM=";
+  };
+
+  httpcore2 = wheelPackage {
+    pname = "httpcore2";
+    wheelName = "httpcore2";
+    version = "2.18.1";
+    hash = "sha256-fvoqK7buHEmYWSdiUuZQg7esQ0+Xgalsmm1xeLnuwlI=";
+    dependencies = [ py.h11 livekitPy.truststore ];
+  };
+
+  httpx2 = wheelPackage {
+    pname = "httpx2";
+    wheelName = "httpx2";
+    version = "2.18.1";
+    hash = "sha256-ckErPSSRtgKH7Q0mGxl+OxuIQhKiBUklzEhqjz2Hg3I=";
+    dependencies = [ py.anyio httpcore2 py.idna livekitPy.truststore ];
+  };
+
+  jiter = wheelPackage (nativeWheel // {
+    pname = "jiter";
+    wheelName = "jiter";
+    version = "0.16.0";
+    hash = "sha256-SQYP1wc3+tWdM7qdzA2DJH3J53GH3iYFOhnBbJ8yvWk=";
+    python = "cp314";
+    abi = "cp314";
+    platform = "manylinux_2_17_x86_64.manylinux2014_x86_64";
+  });
+
   # --- OpenTelemetry -------------------------------------------------------
   #
-  # nixpkgs is on 1.34; livekit-agents needs >=1.39,<1.45 and imports
+  # nixpkgs is on 1.34; livekit-agents needs >=1.45,<1.46 and imports
   # `ReadWriteLogRecord`, which does not exist before 1.39. The whole family
-  # version-locks to itself (`opentelemetry-api==1.44.0` and friends), so it
+  # version-locks to itself (`opentelemetry-api==1.45.0` and friends), so it
   # moves as one set.
 
-  otelVersion = "1.44.0";
+  otelVersion = "1.45.0";
 
   opentelemetry-api = wheelPackage {
     pname = "opentelemetry-api";
     wheelName = "opentelemetry_api";
     version = otelVersion;
-    hash = "sha256-lLmMiTqRuIZX6qweO6iWGM24W+aRgZZwU1TzRyiyze8=";
+    hash = "sha256-gOBoq6fNVsi1hRLWo2+NJcsd+qDApMwck4zPnzYtnLM=";
     dependencies = [ py.typing-extensions ];
     pythonImportsCheck = [ "opentelemetry.trace" ];
   };
@@ -133,8 +136,8 @@ let
   opentelemetry-semantic-conventions = wheelPackage {
     pname = "opentelemetry-semantic-conventions";
     wheelName = "opentelemetry_semantic_conventions";
-    version = "0.65b0"; # the 1.44.0 generation
-    hash = "sha256-HKzeewrTBvhMXvCMPb4buvIBZbum+L/0O2cOVVoIa8s=";
+    version = "0.66b0"; # the 1.45.0 generation
+    hash = "sha256-F1sZ3ZjERz9PQ6Kx31kYb9e0pIzT93y+A0OLbW/aIwo=";
     dependencies = [ opentelemetry-api py.typing-extensions ];
     pythonImportsCheck = [ "opentelemetry.semconv" ];
   };
@@ -143,7 +146,7 @@ let
     pname = "opentelemetry-sdk";
     wheelName = "opentelemetry_sdk";
     version = otelVersion;
-    hash = "sha256-3wgcTGvP2xIR4+hhQDdnkmQxKKJfjXLR0nZ1k25+lq0=";
+    hash = "sha256-XcY0yUZUb2G3V8WxeB+f0aEOlv+vc1fHl+UI/pxX514=";
     dependencies = [
       opentelemetry-api
       opentelemetry-semantic-conventions
@@ -156,7 +159,7 @@ let
     pname = "opentelemetry-proto";
     wheelName = "opentelemetry_proto";
     version = otelVersion;
-    hash = "sha256-iYsVWg4VV6/YZ0ePthWOgSKkYynKC7jcU8xV6Y8Bf1Y=";
+    hash = "sha256-lzFWY1nXuOHuHhSdjkrWhlurll5letM4fsJ4TRaSdmY=";
     dependencies = [ py.protobuf ];
     pythonImportsCheck = [ "opentelemetry.proto" ];
   };
@@ -165,18 +168,35 @@ let
     pname = "opentelemetry-exporter-otlp-proto-common";
     wheelName = "opentelemetry_exporter_otlp_proto_common";
     version = otelVersion;
-    hash = "sha256-mp/mG7pz2AKQS8mJ8da0p7HuQPBsQOmNb4WvZarrtpQ=";
+    hash = "sha256-fhQQrm0+0wH3p0vslkZ9UZ0/N+UvnZWzCa4SXloa+GM=";
     dependencies = [ opentelemetry-proto ];
     pythonImportsCheck = [ "opentelemetry.exporter.otlp.proto.common" ];
+  };
+
+  opentelemetry-exporter-http-transport = wheelPackage {
+    pname = "opentelemetry-exporter-http-transport";
+    wheelName = "opentelemetry_exporter_http_transport";
+    version = "0.66b0";
+    hash = "sha256-yCaJkooRUFoqCiagSv4M4G0nDT25hLwWwagP+pAtsA4=";
+    dependencies = [ opentelemetry-api py.urllib3 ];
+  };
+
+  opentelemetry-exporter-otlp-common = wheelPackage {
+    pname = "opentelemetry-exporter-otlp-common";
+    wheelName = "opentelemetry_exporter_otlp_common";
+    version = "0.66b0";
+    hash = "sha256-NdJMhnMQ9HE6lziwICtrred5VUGPzLni9+6gG3YmORY=";
+    dependencies = [ opentelemetry-sdk ];
   };
 
   opentelemetry-exporter-otlp-proto-grpc = wheelPackage {
     pname = "opentelemetry-exporter-otlp-proto-grpc";
     wheelName = "opentelemetry_exporter_otlp_proto_grpc";
     version = otelVersion;
-    hash = "sha256-ahpkXqGCovWUQMUfqDAdMJ8zJKj51l+DlVhLBktn7k4=";
+    hash = "sha256-WoRgRkpCH94kW+DrHK1sYFmgeEXRiWr7dMlj+EcXkHA=";
     dependencies = [
       opentelemetry-api
+      opentelemetry-exporter-otlp-common
       opentelemetry-exporter-otlp-proto-common
       opentelemetry-proto
       opentelemetry-sdk
@@ -191,14 +211,15 @@ let
     pname = "opentelemetry-exporter-otlp-proto-http";
     wheelName = "opentelemetry_exporter_otlp_proto_http";
     version = otelVersion;
-    hash = "sha256-g4WS/Od0wci7e5oKf6y/qC4XvlqKTpTO8Qy4SuAmuuM=";
+    hash = "sha256-dDhfmSZtr97/9B89pLdvbbp50jep1Eh+b/HuZTx0oKM=";
     dependencies = [
       opentelemetry-api
+      opentelemetry-exporter-otlp-common
       opentelemetry-exporter-otlp-proto-common
       opentelemetry-proto
       opentelemetry-sdk
       py.googleapis-common-protos
-      py.requests
+      opentelemetry-exporter-http-transport
       py.typing-extensions
     ];
     pythonImportsCheck = [ "opentelemetry.exporter.otlp.proto.http" ];
@@ -210,7 +231,7 @@ let
     pname = "opentelemetry-exporter-otlp";
     wheelName = "opentelemetry_exporter_otlp";
     version = otelVersion;
-    hash = "sha256-SkmPqNj9i+no4tF1/lUko/5YHM/63YUJ24ZSal+5cFE=";
+    hash = "sha256-PemlsYZI3BJMdR9UfYx6k7F33a5VJWaYGnktGKBjFFw=";
     dependencies = [
       opentelemetry-exporter-otlp-proto-grpc
       opentelemetry-exporter-otlp-proto-http
@@ -222,8 +243,8 @@ let
   livekit-protocol = wheelPackage {
     pname = "livekit-protocol";
     wheelName = "livekit_protocol";
-    version = "1.1.22";
-    hash = "sha256-XC7chDpI/iHQW4LGN8Pp65KoijS6Hiw5hXrKDmEFqE8=";
+    version = "2.0.1";
+    hash = "sha256-ucLmR7eGO+dNgyAJPJkbbyNhBjjqgzkgVNKsGAS7qQM=";
     dependencies = [ py.protobuf py.types-protobuf ];
     pythonImportsCheck = [ "livekit.protocol" ];
   };
@@ -231,18 +252,21 @@ let
   livekit-api = wheelPackage {
     pname = "livekit-api";
     wheelName = "livekit_api";
-    version = "1.2.0";
-    hash = "sha256-MH+OXPsDWMPKCRgUq3aK9ViWAiFRvNf5UZVMzvoDaiQ=";
+    version = "2.0.1";
+    hash = "sha256-+EPnJ/5yv2AF/+wlBvxGqapSR8FQkojzYYLne+35KcY=";
     dependencies = [
       livekit-protocol
-      py.aiohttp
+      livekitPy.aiohttp
+      py.idna
+      multidict
       py.protobuf
-      py.pyjwt
+      pyjwt
       py.types-protobuf
     ];
     pythonImportsCheck = [ "livekit.api" ];
   };
 
+  # Agents 1.9.2 pins the RTC SDK to 1.2.1 exactly.
   # The rtc SDK. `livekit` is the PyPI name; the module is `livekit.rtc`, and
   # the 27MB liblivekit_ffi.so under its resources/ is the Rust core.
   livekit-rtc = wheelPackage (
@@ -250,9 +274,9 @@ let
     // {
       pname = "livekit";
       wheelName = "livekit";
-      version = "1.1.18";
+      version = "1.2.1";
       platform = "manylinux_2_28_x86_64";
-      hash = "sha256-3CRhtmj/pmylBNBciK9+pkA3L1NnKuNnFFQS43TWr/A=";
+      hash = "sha256-yaAmnMI6iJ4g9xZAWln7rjdaAkjqPS0EPaEDz7C3FxE=";
       dependencies = [
         py.aiofiles
         py.numpy
@@ -269,29 +293,26 @@ let
     // {
       pname = "livekit-blingfire";
       wheelName = "livekit_blingfire";
-      version = "1.1.0";
+      version = "1.2.1";
       python = "cp314";
       abi = "cp314";
       platform = "manylinux_2_24_x86_64.manylinux_2_28_x86_64";
-      hash = "sha256-21k8BEo6/zivC01PPXOarUskx0DIAlW/+soHry+eZyE=";
+      hash = "sha256-R5WqBalzf7po4eZVNB3po7r187kWvb3HOK113NlM9YY=";
       pythonImportsCheck = [ "livekit.blingfire" ];
     }
   );
 
-  # Core (non-optional) dependency of livekit-agents. Self-contained: the
-  # models it runs are compiled into the extension, so nothing is fetched at
-  # runtime. Distinct from livekit-plugins-turn-detector, which pulls
-  # transformers and downloads weights from HuggingFace on first use.
+  # The v1-mini detector loads the bundled model without network access.
   livekit-local-inference = wheelPackage (
     nativeWheel
     // {
       pname = "livekit-local-inference";
       wheelName = "livekit_local_inference";
-      version = "0.2.7";
+      version = "0.3.2";
       python = "cp314";
       abi = "cp314";
       platform = "manylinux_2_27_x86_64.manylinux_2_28_x86_64";
-      hash = "sha256-epe8KTK3P3LFJGy4NQzyzX0h/GI3BT/HwaxkU1LtDz8=";
+      hash = "sha256-MIKDUbMAUIuj2jqDUkZEJmMF+sxD1HfsnQ3F5VJ4tWA=";
       pythonImportsCheck = [ "livekit.local_inference" ];
     }
   );
@@ -300,8 +321,8 @@ let
   json-repair = wheelPackage {
     pname = "json-repair";
     wheelName = "json_repair";
-    version = "0.60.1";
-    hash = "sha256-um/5dPKovvL3doFEp/A/hwqBZEPwPaJ6Sc3Q7DGngEk=";
+    version = "0.63.5";
+    hash = "sha256-DjmzBm94KbS9f8YU5GPP1P96TEb4L1tlQx/BHimnTIE=";
     pythonImportsCheck = [ "json_repair" ];
   };
 
@@ -315,21 +336,18 @@ let
     pythonImportsCheck = [ "websockets" ];
   };
 
-  # livekit-agents requires openai>=2. nixpkgs has 2.41.1; this pure wheel keeps
-  # the 2.54.0 client the agent line was validated against, with its realtime extra.
+  # Agents imports the OpenAI client, including its realtime extra.
   openai = wheelPackage {
     pname = "openai";
     wheelName = "openai";
-    version = "2.54.0";
-    hash = "sha256-iQiXiRl8zbh/FzoDFF7RWY0AeVIgyT6Wz3ErHL9eXys=";
+    version = "3.19.0";
+    hash = "sha256-6qWVhTMuVKv3HIAR2b/bO0rs6tc6Cq2XfpeXVnVtQt8=";
     dependencies = [
       py.anyio
-      py.distro
-      py.httpx
-      py.jiter
+      httpx2
+      jiter
       py.pydantic
       py.sniffio
-      py.tqdm
       py.typing-extensions
       websockets
     ];
@@ -339,8 +357,8 @@ let
   livekit-agents = wheelPackage {
     pname = "livekit-agents";
     wheelName = "livekit_agents";
-    version = "1.8.1";
-    hash = "sha256-Pp5Ocy7OvPBRLV7sJWIaNlw1ciidHxNjltihxep44qw=";
+    version = "1.9.2";
+    hash = "sha256-jT1bxs/SlCf95OPPszASIgDfSRb/PuVe7r1qoBq1G3A=";
 
     # nixpkgs builds upstream's nest-asyncio v1.6.0 tag, but that tag's own
     # metadata still reports 1.5.9 (upstream forgot the bump). The bound is
@@ -348,6 +366,7 @@ let
     pythonRelaxDeps = [ "nest-asyncio" ];
 
     dependencies = [
+      httpx2
       json-repair
       livekit-api
       livekit-blingfire
@@ -358,7 +377,7 @@ let
       opentelemetry-exporter-otlp
       opentelemetry-sdk
       py.aiofiles
-      py.aiohttp
+      livekitPy.aiohttp
       py.av
       py.certifi
       py.click
@@ -373,7 +392,7 @@ let
       py.protobuf
       py.psutil
       py.pydantic
-      py.pyjwt
+      pyjwt
       py.pyyaml
       py.sounddevice
       py.typer
@@ -390,8 +409,8 @@ let
   livekit-plugins-silero = wheelPackage {
     pname = "livekit-plugins-silero";
     wheelName = "livekit_plugins_silero";
-    version = "1.8.1";
-    hash = "sha256-CkGrNFSgECBzyzZFejsAUTPX6tHoNvVUHv1q8Wz7SmE=";
+    version = "1.9.2";
+    hash = "sha256-H274X0eXNskEMjqdO6jWXwFYqE0S4pPGb/m6QnyKxLQ=";
     dependencies = [
       livekit-agents
       py.numpy
@@ -400,27 +419,13 @@ let
     pythonImportsCheck = [ "livekit.plugins.silero" ];
   };
 
-  livekit-plugins-turn-detector = wheelPackage {
-    pname = "livekit-plugins-turn-detector";
-    wheelName = "livekit_plugins_turn_detector";
-    version = "1.8.1";
-    hash = "sha256-358qOnFoZZt6nrvkLtTzAdU9+WUfckAzT6BiwAOX47c=";
-    dependencies = [
-      livekit-agents
-      py.jinja2
-      py.onnxruntime
-      py.transformers
-    ];
-    pythonImportsCheck = [ "livekit.plugins.turn_detector" ];
-  };
-
   # The ElevenLabs plugin is pure Python and shares the pinned agent runtime.
   # Its upstream wheel is py3-none-any, so it is compatible with this cp314 env.
   livekit-plugins-elevenlabs = wheelPackage {
     pname = "livekit-plugins-elevenlabs";
     wheelName = "livekit_plugins_elevenlabs";
-    version = "1.8.1";
-    hash = "sha256-2HW1pViPU3ZZcgeDJOEtxsS49zHunhjF/PeTBV86w/o=";
+    version = "1.9.2";
+    hash = "sha256-UJDO4Py1NsLIOqFtni3jTSWs3tkzoGAlG3u0jWqSP5U=";
     dependencies = [ livekit-agents ];
     pythonImportsCheck = [ "livekit.plugins.elevenlabs" ];
   };
@@ -434,127 +439,28 @@ assert pythonVersionOk;
   livekit-agents
   livekit-plugins-silero
   livekit-plugins-elevenlabs
-  livekit-plugins-turn-detector
 ])).overrideAttrs
   (old: {
-    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
-
-    # Nix builds are sandboxed without network access, so loading the VAD here
-    # is what proves silero_vad.onnx is read out of the store rather than
-    # downloaded on first use. A regression would otherwise only surface as a
-    # hang on the deploy host, with no route to the network to recover.
+    # Exercise the bundled turn detector and VAD with no network or user cache.
     postBuild = (old.postBuild or "") + ''
-      echo "checking the voice env resolves offline..."
-      wrapProgram "$out/bin/python3.14" --set HF_HUB_CACHE "${turnDetectorModel}/hub"
-      # LiveKit's forkserver uses sys.executable directly, bypassing this wrapper.
-      # Set the cache from site startup so every interpreter finds packaged weights.
-      cat > "$out/lib/python3.14/site-packages/livekit-model-cache.pth" <<'PY'
-      import os; os.environ["HF_HUB_CACHE"] = "${turnDetectorModel}/hub"
-      PY
       mkdir -p "$TMPDIR/clean-home" "$TMPDIR/clean-cache"
       env -i HOME="$TMPDIR/clean-home" XDG_CACHE_HOME="$TMPDIR/clean-cache" PATH="${pkgs.coreutils}/bin" "$out/bin/python" - <<'PY'
-      import asyncio
-      import json
-      import os
-      import subprocess
-      import sys
-      import textwrap
       from importlib.resources import files
       from pathlib import Path
-
-      os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-
+      import numpy as np
       import livekit.agents
-      from huggingface_hub import hf_hub_download
-      from livekit.agents.testing import fake_job_context
+      from livekit.agents.inference import TurnDetector
+      from livekit.local_inference import EOT, EOT_THRESHOLDS
       from livekit.plugins import elevenlabs, silero
-      from livekit.plugins.turn_detector.multilingual import MultilingualModel, _EUORunnerMultilingual
 
-      assert livekit.agents.__version__.startswith("1.8."), livekit.agents.__version__
+      assert livekit.agents.__version__ == "1.9.2"
+      assert TurnDetector(version="v1-mini").model == "turn-detector-v1-mini"
+      assert {"en", "es"} <= EOT_THRESHOLDS.keys()
+      score = EOT().predict(np.zeros(16000, dtype=np.int16), turn_samples=16000)
+      assert 0 <= score <= 1, score
+      stt = elevenlabs.STT(model="scribe_v3_live", api_key="synthetic-test-key")
+      assert stt.capabilities.streaming and stt.capabilities.interim_results
 
-      async def construct_multilingual_model():
-          with fake_job_context():
-              return MultilingualModel()
-
-      detector = asyncio.run(construct_multilingual_model())
-      assert isinstance(detector, MultilingualModel)
-      runner = _EUORunnerMultilingual()
-      runner.initialize()
-      assert runner._session is not None
-      assert runner._tokenizer is not None
-      assert Path(sys.executable).name == ".python3.14-wrapped", sys.executable
-      subprocess.run(
-          [
-              "${pkgs.coreutils}/bin/env",
-              "-i",
-              f"HOME={os.environ['HOME']}",
-              f"XDG_CACHE_HOME={os.environ['XDG_CACHE_HOME']}",
-              f"PATH={os.environ['PATH']}",
-              sys.executable,
-              "-c",
-              textwrap.dedent(
-                  """
-                  import asyncio
-                  import json
-                  import os
-                  from multiprocessing import get_context
-
-                  os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-                  from livekit.agents.inference_runner import _InferenceRunner
-                  from livekit.agents.ipc.inference_proc_executor import InferenceProcExecutor
-                  from livekit.agents.testing import fake_job_context
-                  from livekit.plugins.turn_detector.english import EnglishModel
-                  from livekit.plugins.turn_detector.multilingual import MultilingualModel
-
-                  async def main():
-                      cache_dir = os.environ["HF_HUB_CACHE"]
-                      os.environ.pop("HF_HUB_CACHE", None)
-                      runners = _InferenceRunner.registered_runners
-                      required_runners = {"lk_end_of_utterance_en", "lk_end_of_utterance_multilingual"}
-                      assert required_runners <= runners.keys(), runners.keys()
-                      executor = InferenceProcExecutor(
-                          runners=runners,
-                          initialize_timeout=120,
-                          close_timeout=5,
-                          memory_warn_mb=0,
-                          memory_limit_mb=0,
-                          ping_interval=30,
-                          ping_timeout=30,
-                          high_ping_threshold=10,
-                          mp_ctx=get_context("forkserver"),
-                          loop=asyncio.get_running_loop(),
-                          http_proxy=None,
-                      )
-                      await executor.start()
-                      try:
-                          await executor.initialize()
-                          os.environ["HF_HUB_CACHE"] = cache_dir
-                          with fake_job_context(inference_executor=executor):
-                              detector = MultilingualModel()
-                              english_detector = EnglishModel()
-                          assert isinstance(detector, MultilingualModel)
-                          assert isinstance(english_detector, EnglishModel)
-                          for runner_name in runners:
-                              response = await executor.do_inference(
-                                  runner_name,
-                                  json.dumps({"chat_ctx": [{"role": "user", "content": "hello there"}]}).encode(),
-                              )
-                              assert response is not None, runner_name
-                              assert json.loads(response)["eou_probability"] >= 0, runner_name
-                      finally:
-                          await executor.aclose()
-
-                  asyncio.run(main())
-                  """
-              ),
-          ],
-          check=True,
-      )
-      languages = hf_hub_download(
-          "livekit/turn-detector", "languages.json", revision="${turnDetectorModelRevision}",
-          local_files_only=True,
-      )
-      assert json.loads(Path(languages).read_text())
       # The key is synthetic; constructing the plugin must not make a request.
       elevenlabs.TTS(api_key="synthetic-test-key")
 

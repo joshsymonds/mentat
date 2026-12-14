@@ -2413,7 +2413,7 @@ sleep() { printf 'sleep\n' >> "$KILL_LOG"; }
         self.assertNotIn("nix build", run_script)
         for module in (
             "livekit.plugins.elevenlabs",
-            "livekit.plugins.turn_detector", "livekit.plugins.silero",
+            "livekit.local_inference", "livekit.plugins.silero",
         ):
             self.assertIn(module, batch_script)
         self.assertNotIn("livekit.plugins.openai", batch_script)
@@ -2427,8 +2427,8 @@ sleep() { printf 'sleep\n' >> "$KILL_LOG"; }
 
         def import_module(module):
             observed.append(module)
-            if module == "livekit.plugins.turn_detector":
-                raise ImportError("No module named livekit.plugins.turn_detector")
+            if module == "livekit.local_inference":
+                raise ImportError("No module named livekit.local_inference")
             return object()
 
         with patch("importlib.import_module", side_effect=import_module):
@@ -2437,14 +2437,14 @@ sleep() { printf 'sleep\n' >> "$KILL_LOG"; }
 
         self.assertEqual(
             str(failure.exception),
-            "candidate voice environment missing required module livekit.plugins.turn_detector: "
-            "No module named livekit.plugins.turn_detector",
+            "candidate voice environment missing required module livekit.local_inference: "
+            "No module named livekit.local_inference",
         )
         self.assertEqual(
             observed,
             ["aiohttp", "livekit.api", "livekit.rtc",
              "livekit.plugins.elevenlabs", "livekit.plugins.silero",
-             "livekit.plugins.turn_detector"],
+             "livekit.local_inference"],
         )
 
     def test_setpriv_is_resolved_outside_service_path_for_all_launches(self):

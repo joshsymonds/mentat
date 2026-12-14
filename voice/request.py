@@ -57,7 +57,7 @@ CONSULT_HISTORY_CHARS = 6000
 CONSULT_TURN_CHARS = 1500
 VOICE_CARD_MARKER = "---VOICE-CARD---"
 PRIVATE_CONTEXT_ENV = "MENTAT_VOICE_PRIVATE"
-# Scribe v2 realtime accepts at most 50 keyterms of at most 20 characters each.
+# Mentat conservatively accepts at most 50 keyterms of at most 20 characters each.
 MAX_KEYTERMS = 50
 MAX_KEYTERM_CHARS = 20
 CLOSE_TAIL_S = 1.0

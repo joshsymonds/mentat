@@ -27,10 +27,10 @@ from livekit.agents import (
     get_job_context,
     tts,
 )
+from livekit.agents.inference import TurnDetector
 from livekit.agents.voice import SpeechHandle, io, room_io
 from livekit.agents.voice.transcription import TranscriptSynchronizer
 from livekit.plugins import elevenlabs, silero
-from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 from preconnect import PreConnectRoomIO
 from request import (
@@ -59,8 +59,8 @@ CONSULT_FAILED = "I couldn't complete that request with Mentat. Please try again
 HERE = Path(__file__).parent
 PERSONA_PATH = HERE / "persona.md"
 EARCON_PATH = HERE / "assets" / "earcon.wav"
-TTS_VOICE = "21m00Tcm4TlvDq8ikWAM"
-STT_MODEL = "scribe_v2_realtime"
+TTS_VOICE = "sEvGe9OwdHzYMnAxOHZM"
+STT_MODEL = "scribe_v3_live"
 # Scribe commits a transcript segment after this much silence. The turn
 # detector waits for that final before ending a turn, so a shorter window let
 # it end turns at ordinary mid-sentence pauses (0.6-0.8 s in live evals).
@@ -1129,7 +1129,7 @@ class FrontAgent(Agent):
 def build_stt(
     api_key: str, keyterms: tuple[str, ...], commits: ScribeCommitController | None = None
 ) -> Any:
-    """ElevenLabs Scribe v2 realtime, English-primary, biased toward private names."""
+    """ElevenLabs Scribe v3 Live, English-primary, biased toward private names."""
     return CommitSTT(
         commits=commits,
         model=STT_MODEL,
@@ -1228,7 +1228,7 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=stt,
         tts=tts.StreamAdapter(tts=tts_provider),
         turn_handling={
-            "turn_detection": MultilingualModel(),
+            "turn_detection": TurnDetector(version="v1-mini"),
             "endpointing": {"min_delay": 0.5, "max_delay": 3.0},
         },
         transcription_timeout=STT_STALL_TIMEOUT,
