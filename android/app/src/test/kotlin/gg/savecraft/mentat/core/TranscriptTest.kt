@@ -70,6 +70,20 @@ class TranscriptTest {
         assertEquals(listOf(first, second), transcript.segments)
     }
 
+    @Test
+    fun delayedChunksPreserveStreamOrderWithoutRevertingCorrections() {
+        val transcript = Transcript()
+        val question = segment("q", "caller", "Where", false).copy(streamOrder = 1)
+        val answer = segment("a", "agent", "Here", false).copy(streamOrder = 2)
+        val correction = question.copy(text = "When?", streamOrder = 3)
+
+        transcript.update(answer)
+        transcript.update(correction)
+        transcript.update(question)
+
+        assertEquals(listOf(correction, answer), transcript.segments)
+    }
+
     private fun segment(
         id: String,
         participant: String = "assistant",

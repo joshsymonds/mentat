@@ -18,6 +18,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 
 @RunWith(RobolectricTestRunner::class)
@@ -91,6 +93,31 @@ class LiveKitSessionTest {
                 LiveKitEvent.Disconnected("CONNECTION_TIMEOUT", graceful = false),
             ),
         )
+    }
+
+    @Test
+    fun agentWordsArriveBeforeStreamCloses() = runBlocking {
+        val updates = mutableListOf<TranscriptSegment>()
+        val segment = TranscriptSegment("one", "agent", "", final = false)
+        val chunks = flow {
+            emit("Hello")
+            assertEquals(listOf(segment.copy(text = "Hello")), updates)
+            emit(" there")
+            assertEquals(segment.copy(text = "Hello there"), updates.last())
+        }
+        streamTranscript(chunks, segment, isLocalSpeaker = false) { updates.add(it) }
+        assertEquals(segment.copy(text = "Hello there", final = true), updates.last())
+    }
+
+    @Test
+    fun callerSnapshotsStayPartialUntilTheEntireFinalStreamArrives() = runBlocking {
+        val updates = mutableListOf<TranscriptSegment>()
+        val segment = TranscriptSegment("one", "caller", "", final = false)
+        streamTranscript(flowOf("Hi"), segment, true) { updates.add(it) }
+        assertEquals(listOf(segment.copy(text = "Hi")), updates)
+        streamTranscript(flowOf("Hey", " there"), segment.copy(final = true), true) { updates.add(it) }
+        assertTrue(updates.dropLast(1).none { it.final })
+        assertEquals(segment.copy(text = "Hey there", final = true), updates.last())
     }
 
     @Test

@@ -3,6 +3,7 @@ package gg.savecraft.mentat.session
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.util.Log
 import gg.savecraft.mentat.R
 import gg.savecraft.mentat.core.SessionEvent
 import gg.savecraft.mentat.core.TranscriptSegment
@@ -14,6 +15,7 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.audio.withPreconnectAudio
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
+import io.livekit.android.room.datastream.StreamException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 sealed interface LiveKitEvent {
@@ -79,6 +82,27 @@ interface LiveKitSession {
     }
 }
 
+internal suspend fun streamTranscript(
+    chunks: Flow<String>,
+    segment: TranscriptSegment,
+    isLocalSpeaker: Boolean,
+    emit: suspend (TranscriptSegment) -> Unit,
+) {
+    // Each caller stream replaces the previous recognition snapshot. The agent
+    // instead writes deltas into one stream and puts its final flag in the
+    // trailer, which LiveKit Android 2.27 doesn't expose.
+    val text = StringBuilder()
+    chunks.collect { chunk ->
+        if (chunk.isNotEmpty()) {
+            text.append(chunk)
+            emit(segment.copy(text = text.toString(), final = false))
+        }
+    }
+    if (text.isNotEmpty() && (segment.final || !isLocalSpeaker)) {
+        emit(segment.copy(text = text.toString(), final = true))
+    }
+}
+
 internal fun voiceRoomOverrides() = LiveKitOverrides(
     // Android's WebRTC network monitor can pin ICE sockets to physical Wi-Fi
     // and omit the Tailscale tunnel. Let Android route them like signaling.
@@ -105,17 +129,21 @@ class AndroidLiveKitSession(context: Context) : LiveKitSession {
                 event.toLiveKitEvent()?.let(mutableEvents::tryEmit)
             }
         }
+        val streamOrder = AtomicLong()
         room.registerTextStreamHandler(TRANSCRIPTION_TOPIC) { reader, participantIdentity ->
+            val segment = LiveKitSession.transcriptSegmentFor(
+                streamId = reader.info.id,
+                participantIdentity = participantIdentity.value,
+                text = "",
+                attributes = reader.info.attributes,
+            ).copy(streamOrder = streamOrder.incrementAndGet())
+            val localSpeaker = participantIdentity == room.localParticipant.identity
             scope.launch {
-                val text = reader.readAll().joinToString("")
-                mutableTranscripts.emit(
-                    LiveKitSession.transcriptSegmentFor(
-                        streamId = reader.info.id,
-                        participantIdentity = participantIdentity.value,
-                        text = text,
-                        attributes = reader.info.attributes,
-                    ),
-                )
+                try {
+                    streamTranscript(reader.flow, segment, localSpeaker, mutableTranscripts::emit)
+                } catch (error: StreamException) {
+                    Log.w("LiveKitSession", "Transcript stream ended early", error)
+                }
             }
         }
     }

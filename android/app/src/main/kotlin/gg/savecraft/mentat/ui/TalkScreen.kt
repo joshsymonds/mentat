@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.annotation.StringRes
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.stringResource
@@ -87,9 +88,11 @@ fun TalkScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                // Anchor new words to the bottom while still allowing scrollback.
+                reverseLayout = true,
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
             ) {
-                items(transcript, key = { it.id }) { segment ->
+                items(transcript.asReversed(), key = { it.id }) { segment ->
                     Caption(segment)
                 }
             }
