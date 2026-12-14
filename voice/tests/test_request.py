@@ -110,6 +110,15 @@ class RequestTest(unittest.TestCase):
             [("user", "old"), ("assistant", "reply"), ("user", "new")],
         )
 
+    def test_interrupted_reply_keeps_the_estimated_cutoff_in_the_next_prompt(self):
+        reply = Message("assistant", "long reply " * 200 + "last spoken words")
+        reply.interrupted = True
+        prompt = consult_envelope("card", "", recent_turns([reply]), "go on")
+        self.assertIn("assistant (interrupted, estimated audio", prompt)
+        self.assertIn("do not assume the user heard anything later", prompt)
+        self.assertIn("…", prompt)
+        self.assertIn("last spoken words", prompt)
+
     def test_recent_turns_omits_non_messages_and_empty_messages(self):
         class NonMessage:
             type = "function_call"

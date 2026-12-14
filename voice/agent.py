@@ -27,7 +27,8 @@ from livekit.agents import (
     get_job_context,
     tts,
 )
-from livekit.agents.voice import room_io
+from livekit.agents.voice import SpeechHandle, io, room_io
+from livekit.agents.voice.transcription import TranscriptSynchronizer
 from livekit.plugins import elevenlabs, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
@@ -515,6 +516,7 @@ class FrontAgent(Agent):
         self._voice_trace_enabled = bool(os.environ.get("MENTAT_EVAL_VOICE_LOG"))
         self._traced_voices: dict[str, str] | None = {} if self._voice_trace_enabled else None
         self._voice_reply_number = 0
+        self._last_speech: SpeechHandle | None = None
         input_audio_dir = os.environ.get("MENTAT_VOICE_INPUT_RECORD_DIR")
         self._input_audio = (
             InputAudioRecorder(room_name, input_audio_dir) if input_audio_dir else None
@@ -741,6 +743,7 @@ class FrontAgent(Agent):
                     turn_id=turn_id,
                 )
             handle = self.session.say(speech_source(queue), allow_interruptions=True)
+            self._last_speech = handle
             completion = asyncio.create_task(handle.wait_for_playout())
             return queue, handle, completion
 
@@ -993,9 +996,19 @@ class FrontAgent(Agent):
         if sms_declined:
             self._sms_consent = False
 
+        # LiveKit omits the chat item when an interruption precedes the
+        # first estimated word. Claude may still have generated a full reply.
+        previous = getattr(self, "_last_speech", None)
+        self._last_speech = None
+        summary = ""
+        if previous is not None and previous.interrupted and not previous.chat_items:
+            summary = (
+                "The last utterance was interrupted before any words were "
+                "confirmed played. Do not assume the user heard it."
+            )
         envelope = consult_envelope(
             self._voice_card,
-            summary="",
+            summary=summary,
             last_turns=recent_turns(chat_ctx.items),
             question=question,
         )
@@ -1158,6 +1171,44 @@ def prewarm(proc: agents.JobProcess) -> None:
     )
 
 
+class EarlyCaptions(io.TextOutput):
+    """Publish generated text immediately while tracking playout for barge-in."""
+
+    def __init__(self, room: io.TextOutput, playback: io.TextOutput) -> None:
+        super().__init__(label="EarlyCaptions", next_in_chain=playback)
+        self._room = room
+        self._playback = playback
+
+    async def capture_text(self, text: str) -> None:
+        await self._playback.capture_text(text)
+        await self._room.capture_text(text)
+
+    def flush(self) -> None:
+        self._playback.flush()
+        self._room.flush()
+
+    def on_attached(self) -> None:
+        super().on_attached()
+        self._room.on_attached()
+
+    def on_detached(self) -> None:
+        super().on_detached()
+        self._room.on_detached()
+
+
+def enable_early_captions(output: io.AgentOutput) -> TranscriptSynchronizer:
+    # RoomIO normally puts its publisher *after* the synchronizer. Feed both
+    # from the same source instead. Only the audio path supplies the estimate
+    # used by AgentSession to truncate an interrupted assistant message.
+    assert output.audio is not None and output.transcription is not None
+    playback = TranscriptSynchronizer(
+        next_in_chain_audio=output.audio, next_in_chain_text=None
+    )
+    output.audio = playback.audio_output
+    output.transcription = EarlyCaptions(output.transcription, playback.text_output)
+    return playback
+
+
 async def entrypoint(ctx: JobContext) -> None:
     """Serve one room until mentatd or the close policy ends it."""
     scribe_commits = ScribeCommitController()
@@ -1181,12 +1232,14 @@ async def entrypoint(ctx: JobContext) -> None:
             "endpointing": {"min_delay": 0.5, "max_delay": 3.0},
         },
         transcription_timeout=STT_STALL_TIMEOUT,
+        use_tts_aligned_transcript=False,
     )
     record_dir = os.environ.get("MENTAT_VOICE_INPUT_RECORD_DIR")
     voice_room_io = PreConnectRoomIO(
         agent_session=session,
         room=ctx.room,
         options=room_io.RoomOptions(
+            text_output=room_io.TextOutputOptions(sync_transcription=False),
             audio_input=room_io.AudioInputOptions(
                 auto_gain_control=False,
                 pre_connect_audio_timeout=10.0,
@@ -1195,12 +1248,17 @@ async def entrypoint(ctx: JobContext) -> None:
         record_dir=Path(record_dir) if record_dir else None,
     )
     voice_room_io_closed = False
+    playback: TranscriptSynchronizer | None = None
 
     async def _close_voice_room_io() -> None:
         nonlocal voice_room_io_closed
         if not voice_room_io_closed:
             try:
-                await voice_room_io.aclose()
+                try:
+                    if playback is not None:
+                        await playback.aclose()
+                finally:
+                    await voice_room_io.aclose()
             except Exception:
                 logger.exception("voice RoomIO cleanup failed")
             else:
@@ -1208,6 +1266,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_close_voice_room_io)
     await voice_room_io.start()
+    playback = enable_early_captions(session.output)
     await ctx.connect()
     instructions, voice_card = load_persona()
     private: PrivateContext = ctx.proc.userdata["private"]

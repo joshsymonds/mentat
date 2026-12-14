@@ -351,10 +351,21 @@ def with_private_context(instructions: str, private: PrivateContext) -> str:
     return rendered
 
 
+INTERRUPTED_ASSISTANT = (
+    "assistant (interrupted, estimated audio through cutoff, "
+    "do not assume the user heard anything later)"
+)
+
+
 def recent_turns(items: Iterable[Any]) -> list[tuple[str, str]]:
     """Return text-bearing message turns, oldest first."""
     return [
-        (str(item.role), str(item.text_content))
+        (
+            INTERRUPTED_ASSISTANT
+            if item.role == "assistant" and getattr(item, "interrupted", False)
+            else str(item.role),
+            str(item.text_content),
+        )
         for item in items
         if getattr(item, "type", None) == "message"
         and getattr(item, "text_content", None)
@@ -421,27 +432,20 @@ def _bounded_history(turns: Iterable[tuple[str, str]]) -> str:
     used = 0
     for role, text in reversed(list(turns)):
         prefix = f"{role}: "
-        capped = _capped(text)
         separator = 1 if selected else 0
-        remaining = CONSULT_HISTORY_CHARS - used - separator
-        line_size = len(prefix) + len(capped)
-        if line_size <= remaining:
-            selected.append(prefix + capped)
-            used += separator + line_size
-            continue
-        content_size = remaining - len(prefix)
-        if content_size > 0:
-            content = capped[: content_size - 1] + "…"
-            selected.append(prefix + content)
-        break
+        remaining = CONSULT_HISTORY_CHARS - used - separator - len(prefix)
+        if remaining <= 0:
+            break
+        limit = min(CONSULT_TURN_CHARS, remaining)
+        if len(text) > limit:
+            # Preserve the estimated cutoff even when a long reply is clipped.
+            if role == INTERRUPTED_ASSISTANT:
+                text = "…" + text[len(text) - limit + 1 :]
+            else:
+                text = text[: limit - 1] + "…"
+        selected.append(prefix + text)
+        used += separator + len(prefix) + len(text)
     return "\n".join(reversed(selected))
-
-
-def _capped(text: str) -> str:
-    """Cap one carried turn, including its explicit truncation marker."""
-    if len(text) <= CONSULT_TURN_CHARS:
-        return text
-    return text[: CONSULT_TURN_CHARS - 1] + "…"
 
 
 # participant attributes mentatd stamps on the phone's token from its call context
