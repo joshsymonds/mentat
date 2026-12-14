@@ -21,6 +21,8 @@
       ../voice/house_rooms.py
       ../voice/house_contract.py
       ../voice/persona.md
+      ../voice/profiles.py
+      ../voice/spoken-style.txt
       ../voice/preconnect.py
       ../voice/request.py
       ../voice/stream.py

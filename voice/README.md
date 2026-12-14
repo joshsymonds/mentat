@@ -21,7 +21,13 @@ so the window must outlast ordinary mid-sentence pauses.
 Scribe keeps English as its primary language, and a Spanish or interpreter
 voice mode adds that language alongside it. The live eval caller still uses
 `OPENAI_API_KEY` from the same secrets file to synthesize and check speech.
-`MENTAT_VOICE_TTS_VOICE` selects the ElevenLabs voice ID. The default is
+
+Edit `spoken-style.txt` for the spoken style shared by ordinary HA, the phone
+worker and consult card, and the inactive household profile. The daemon expands
+`{{SPOKEN_STYLE}}` in the configured prompt. Custom prompts without it pass
+through unchanged. Phone policies stay in `persona.md`.
+
+`MENTAT_VOICE_TTS_VOICE` overrides the English voice ID for both live profiles. The default is
 Mike Mills - Natural Conversations (`sEvGe9OwdHzYMnAxOHZM`), a Voice Library voice.
 Add it to the ElevenLabs account before starting the worker, or select another
 available voice.
@@ -31,7 +37,7 @@ mentatd and reaches it over loopback.
 
 ## Private context
 
-The repository is public, so `persona.md` contains the voice and no private
+The repository is public, so `persona.md` contains phone instructions and no private
 facts. Deployment supplies a TOML file as `MENTAT_VOICE_PRIVATE`:
 
 ```toml
@@ -97,14 +103,14 @@ ssh ultraviolet sudo systemctl stop mentat-voice
 
 The deployed worker needs `agent.py`, `persona.md`, `request.py`, `stream.py`,
 `house_rooms.py`, `house_contract.py`, `preconnect.py`, `voices.py`,
-and `assets/earcon.wav`. Copy them to a private scratch directory with a
+`profiles.py`, `spoken-style.txt`, and `assets/earcon.wav`. Copy them to a private scratch directory with a
 writable home for plugin caches. Use `mktemp -d` rather than a predictable
 path.
 
 ```sh
 DEV_DIR=$(ssh ultraviolet 'mktemp -d /tmp/mentat-voice-dev.XXXXXX')
 ssh ultraviolet "mkdir -p $DEV_DIR/assets $DEV_DIR/home/cache"
-scp voice/agent.py voice/persona.md voice/request.py voice/stream.py voice/house_rooms.py voice/house_contract.py voice/preconnect.py voice/voices.py voice/caller.py ultraviolet:$DEV_DIR/
+scp voice/agent.py voice/persona.md voice/request.py voice/stream.py voice/house_rooms.py voice/house_contract.py voice/preconnect.py voice/voices.py voice/profiles.py voice/spoken-style.txt voice/caller.py ultraviolet:$DEV_DIR/
 scp voice/assets/earcon.wav ultraviolet:$DEV_DIR/assets/
 ```
 

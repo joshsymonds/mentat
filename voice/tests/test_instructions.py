@@ -7,6 +7,7 @@ from pathlib import Path
 VOICE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VOICE_DIR))
 
+from profiles import STYLE_MARKER, load_persona, load_style
 from request import VOICE_CARD_MARKER, split_persona
 
 ROOT = VOICE_DIR.parent
@@ -158,8 +159,11 @@ class InstructionPolicyTest(unittest.TestCase):
         instructions, voice_card = split_persona(self.persona)
         self.assertEqual(instructions, self.instructions.strip())
         self.assertEqual(voice_card, self.voice_card.strip())
+        rendered, voice_card = load_persona()
+        self.assertEqual(rendered, instructions.replace(STYLE_MARKER, load_style()))
+        self.assertEqual(voice_card, load_style() + "\n" + self.voice_card.strip())
         self.assertIn("spoken prose short", voice_card)
-        self.assertIn("Never use lists", voice_card)
+        self.assertIn("Never use lists, bullets, headings, markdown", voice_card)
 
 
 if __name__ == "__main__":

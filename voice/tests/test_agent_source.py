@@ -128,7 +128,7 @@ class AgentSourceContractTest(unittest.TestCase):
         )
         expected_stt_provider = ast.parse(
             'build_stt(os.environ["ELEVENLABS_API_KEY"], ctx.proc.userdata["private"].keyterms, '
-            'scribe_commits)',
+            'scribe_commits, speech=speech)',
             mode="eval",
         ).body
         self.assertEqual(
@@ -143,7 +143,7 @@ class AgentSourceContractTest(unittest.TestCase):
             node.value for node in build_stt.body if isinstance(node, ast.Return)
         )
         expected_scribe = ast.parse(
-            'CommitSTT(commits=commits, model=STT_MODEL, api_key=api_key, language_code="en", '
+            'CommitSTT(commits=commits, model=speech.stt_model, api_key=api_key, language_code=speech.language, '
             'server_vad=STT_SERVER_VAD, tag_audio_events=False, keyterms=list(keyterms))',
             mode="eval",
         ).body
@@ -151,7 +151,17 @@ class AgentSourceContractTest(unittest.TestCase):
             ast.dump(scribe, include_attributes=False),
             ast.dump(expected_scribe, include_attributes=False),
         )
-        self.assertIn('STT_MODEL = "scribe_v3_live"', source)
+        from voice.profiles import phone
+
+        self.assertIn("speech = phone().speech", ast.unparse(entrypoint))
+        with patch.dict(os.environ, {}, clear=True):
+            settings = phone().speech
+            self.assertEqual(settings.stt_model, "scribe_v3_live")
+            self.assertEqual(settings.tts_model, "eleven_v4_turbo")
+            self.assertEqual(settings.language, "en")
+            self.assertEqual(settings.voice_id, "sEvGe9OwdHzYMnAxOHZM")
+        with patch.dict(os.environ, MENTAT_VOICE_TTS_VOICE="override"):
+            self.assertEqual(phone().speech.voice_id, "override")
         self.assertNotIn("openai", source)
         self.assertNotIn("OPENAI_API_KEY", source)
         default_voice = next(
@@ -163,7 +173,7 @@ class AgentSourceContractTest(unittest.TestCase):
             )
         )
         expected_default_voice = ast.parse(
-            'os.environ.get("MENTAT_VOICE_TTS_VOICE", TTS_VOICE)', mode="eval"
+            'speech.voice_id', mode="eval"
         ).body
         self.assertEqual(
             ast.dump(default_voice, include_attributes=False),
@@ -178,7 +188,7 @@ class AgentSourceContractTest(unittest.TestCase):
             )
         )
         expected_tts_provider = ast.parse(
-            'elevenlabs.TTS(model="eleven_v4_turbo", '
+            'elevenlabs.TTS(model=speech.tts_model, '
             'api_key=os.environ["ELEVENLABS_API_KEY"], '
             'voice_id=default_voice)',
             mode="eval",
@@ -195,7 +205,6 @@ class AgentSourceContractTest(unittest.TestCase):
             ast.dump(tts_call, include_attributes=False),
             ast.dump(expected_tts, include_attributes=False),
         )
-        self.assertIn('TTS_VOICE = "sEvGe9OwdHzYMnAxOHZM"', source)
         self.assertIn("Mike Mills - Natural Conversations", (Path(__file__).resolve().parents[1] / "README.md").read_text())
         self.assertIn("MENTAT_VOICE_TTS_VOICE", (Path(__file__).resolve().parents[1] / "README.md").read_text())
         self.assertNotIn("inference.", source)

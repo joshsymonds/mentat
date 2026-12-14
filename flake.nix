@@ -78,6 +78,7 @@
         runHook preInstall
         npm prune --omit=dev
         mkdir -p $out/lib/mentat/scripts
+        install -Dm644 voice/spoken-style.txt $out/lib/mentat/voice/spoken-style.txt
         cp -r src node_modules package.json $out/lib/mentat/
         cp scripts/daily-reminder.ts $out/lib/mentat/scripts/
         makeWrapper ${pkgs.nodejs_24}/bin/node $out/bin/mentatd \

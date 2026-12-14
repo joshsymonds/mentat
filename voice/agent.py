@@ -35,6 +35,7 @@ from livekit.plugins import elevenlabs, silero
 
 from house_rooms import phone_job
 from preconnect import PreConnectRoomIO
+from profiles import SpeechSettings, english_settings, load_persona, phone
 from request import (
     END_CONVERSATION_TOOL,
     PRIVATE_CONTEXT_ENV,
@@ -45,7 +46,6 @@ from request import (
     load_private_context,
     recent_turns,
     run_close_sequence,
-    split_persona,
     turn_request,
     with_private_context,
 )
@@ -59,10 +59,7 @@ TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=600)
 TURN_CONTINUATION_WINDOW = 3.0
 CONSULT_FAILED = "I couldn't complete that request with Mentat. Please try again."
 HERE = Path(__file__).parent
-PERSONA_PATH = HERE / "persona.md"
 EARCON_PATH = HERE / "assets" / "earcon.wav"
-TTS_VOICE = "sEvGe9OwdHzYMnAxOHZM"
-STT_MODEL = "scribe_v3_live"
 # Scribe commits a transcript segment after this much silence. The turn
 # detector waits for that final before ending a turn, so a shorter window let
 # it end turns at ordinary mid-sentence pauses (0.6-0.8 s in live evals).
@@ -167,11 +164,6 @@ class SmsCommentaryBuffer:
                 self._append(text)
                 if index < len(self._blocks) - 1:
                     self._append(None)
-
-
-def load_persona(path: Path = PERSONA_PATH) -> tuple[str, str]:
-    """Read worker instructions and the backend voice card."""
-    return split_persona(path.read_text())
 
 
 class InputAudioRecorder:
@@ -1129,14 +1121,16 @@ class FrontAgent(Agent):
         self._ending_changed()
 
 def build_stt(
-    api_key: str, keyterms: tuple[str, ...], commits: ScribeCommitController | None = None
+    api_key: str, keyterms: tuple[str, ...], commits: ScribeCommitController | None = None,
+    *, speech: SpeechSettings | None = None,
 ) -> Any:
     """ElevenLabs Scribe v3 Live, English-primary, biased toward private names."""
+    speech = speech or english_settings()
     return CommitSTT(
         commits=commits,
-        model=STT_MODEL,
+        model=speech.stt_model,
         api_key=api_key,
-        language_code="en",
+        language_code=speech.language,
         server_vad=STT_SERVER_VAD,
         tag_audio_events=False,
         keyterms=list(keyterms),
@@ -1218,12 +1212,14 @@ async def entrypoint(ctx: JobContext) -> None:
         return
     scribe_commits = ScribeCommitController()
     scribe_commits.start()
+    speech = phone().speech
     stt = build_stt(
-        os.environ["ELEVENLABS_API_KEY"], ctx.proc.userdata["private"].keyterms, scribe_commits
+        os.environ["ELEVENLABS_API_KEY"], ctx.proc.userdata["private"].keyterms, scribe_commits,
+        speech=speech,
     )
-    default_voice = os.environ.get("MENTAT_VOICE_TTS_VOICE", TTS_VOICE)
+    default_voice = speech.voice_id
     tts_provider = elevenlabs.TTS(
-        model="eleven_v4_turbo",
+        model=speech.tts_model,
         api_key=os.environ["ELEVENLABS_API_KEY"],
         voice_id=default_voice,
     )

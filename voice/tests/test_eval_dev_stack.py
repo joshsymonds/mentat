@@ -1658,6 +1658,15 @@ sleep() { printf 'sleep\n' >> "$KILL_LOG"; }
                 pass
         transfers = [args for args, _ in calls if args and args[0] == "scp"]
         self.assertTrue(any(os.fspath(CHECKOUT / "prompt.md") in args for args in transfers))
+        daemon, = [args for args in transfers if args[-1].endswith("/shared/mentat/")]
+        self.assertIn("/nix/store/candidate/lib/mentat/voice", daemon)
+        self.assertIn(os.fspath(CHECKOUT / "prompt.md"), daemon)
+        worker, = [
+            args for args in transfers if args[-1].endswith("/shared/voice/")
+            and os.fspath(CHECKOUT / "voice/agent.py") in args
+        ]
+        for name in ("profiles.py", "spoken-style.txt"):
+            self.assertIn(os.fspath(CHECKOUT / "voice" / name), worker)
 
         with tempfile.TemporaryDirectory() as temporary:
             run_dir = Path(temporary) / "run"

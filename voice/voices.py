@@ -12,12 +12,16 @@ from typing import Any
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+if __package__:
+    from .profiles import VOICE_MODEL
+else:
+    from profiles import VOICE_MODEL
+
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://api.elevenlabs.io/v1"
 VOICE_STATE_ENV = "MENTAT_VOICE_STATE_DIR"
 VOICE_STATE_FILE = "voices.json"
-VOICE_MODEL = "eleven_v4_turbo"
 SHARED_VOICE_PAGE_SIZE = 100
 MAX_SHARED_VOICE_PAGES = 100
 HTTP_TIMEOUT_S = 10
