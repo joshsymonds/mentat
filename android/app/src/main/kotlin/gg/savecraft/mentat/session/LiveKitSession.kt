@@ -90,7 +90,7 @@ internal suspend fun streamTranscript(
 ) {
     // Each caller stream replaces the previous recognition snapshot. The agent
     // instead writes deltas into one stream and puts its final flag in the
-    // trailer, which LiveKit Android 2.27 doesn't expose.
+    // trailer, which LiveKit Android 2.32 doesn't expose.
     val text = StringBuilder()
     chunks.collect { chunk ->
         if (chunk.isNotEmpty()) {
@@ -149,6 +149,9 @@ class AndroidLiveKitSession(context: Context) : LiveKitSession {
     }
 
 
+    // RoomOptions.preconnect in 2.32 starts only after joining the room.
+    // Capture from the chime while the token and the connection are pending.
+    @Suppress("DEPRECATION")
     override suspend fun withPreconnectAudio(operation: suspend () -> Unit) {
         room.withPreconnectAudio(operation = operation)
     }
