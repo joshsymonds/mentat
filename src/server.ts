@@ -13,6 +13,8 @@ import {
   type Effort,
   type Event,
 } from './backend.ts';
+import type { ClaudeCode } from './claudecode.ts';
+import { houseDispatch, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
 import { handleMcp, type McpDependencies } from './mcp.ts';
 import { parseCallContext, type TokenIssuer } from './voicetoken.ts';
@@ -78,6 +80,15 @@ interface TurnRequest {
   meta?: Record<string, string>;
   effort?: Effort;
   model?: string;
+}
+
+/** Server-internal only. The trusted adapter supplies admission outside HTTP. */
+export function dispatchHousehold(
+  backend: ClaudeCode,
+  request: HouseDispatch,
+  signal?: AbortSignal,
+): Promise<AsyncIterable<Event>> {
+  return backend[houseDispatch](request, signal);
 }
 
 export function createHandler(
@@ -275,6 +286,10 @@ async function readTurnRequest(
     fail(res, 400, 'session_id and text are required');
     return undefined;
   }
+  if (isReservedHouseSession(sessionId)) {
+    fail(res, 400, 'reserved household session');
+    return undefined;
+  }
   const options = readSpawnOptions(record, res);
   if (options === undefined) {
     return undefined;
@@ -347,6 +362,10 @@ async function handlePrepare(
   }
   const record = body as Record<string, unknown>;
   const meta = parseMeta(record.meta);
+  if (selectsHouseSession(record) || (meta !== undefined && selectsHouseSession(meta))) {
+    fail(res, 400, 'reserved household session');
+    return;
+  }
   if (meta?.surface !== HOUSEHOLD_SURFACE) {
     fail(res, 400, 'meta.surface must be home-assistant');
     return;
@@ -400,9 +419,12 @@ async function handleVoiceToken(
   }
   try {
     const issued = issuer.issue(parseCallContext(body));
+    const sessionId = `voice-${issued.room}`;
+    if (isReservedHouseSession(sessionId)) {
+      throw new Error('reserved household room');
+    }
     const prestart = (backend as Backend & Partial<VoiceSessionPrestarter>).prestartVoiceSession;
     if (prestart !== undefined) {
-      const sessionId = `voice-${issued.room}`;
       try {
         if (await prestart.call(backend, sessionId)) {
           tracker.trackSession(sessionId);

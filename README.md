@@ -56,12 +56,19 @@ npm start
 `POST /v1/conversation` with `{"session_id","text","meta"}` streams the turn as
 NDJSON; `GET /healthz` reports liveness. See `src/config.ts` for the full surface.
 
+The entire `voice-house-v1-` session prefix is reserved, including malformed IDs.
+Conversation and prepare reject reserved selections. Phone tokens keep their
+`android-` rooms. Only internal server code can dispatch an approved interaction
+with home-assistant authority and trusted satellite, device and area. This path
+has no HTTP route and is disabled in the daemon. Reserved sessions never adopt
+prepared children or use the ordinary resume file.
+
 `POST /v1/prepare` with `{"meta","effort","model"}` spawns the house session ahead
 of the household's next turn and answers `202` without waiting for the spawn. Only
 `meta.surface` `home-assistant` is accepted (`400` otherwise); a backend without it
 answers `404`. The prepared session is held apart from `MENTAT_MAX_SESSIONS`: it is a
 no-op while one is already prepared or spawning, or while live sessions are at the
-cap. The next home-assistant turn with no conversation of its own and the same
+cap. The next ordinary home-assistant turn with no conversation of its own and the same
 effort and model adopts it; a prepared session still unadopted after 60 s closes
 with no memory write-up.
 
