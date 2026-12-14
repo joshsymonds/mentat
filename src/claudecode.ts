@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { AtCapacityError, type Backend, type Effort, type Event, type Turn } from './backend.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
+import { houseDispatch, houseTurn, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
@@ -641,6 +642,8 @@ function makeRecorder(
 }
 
 interface Session {
+  /** Only a consistency check. Permission context always comes from the current turn. */
+  houseIdentity?: string;
   queue: AsyncQueue<SDKUserMessage>;
   iterator: AsyncIterator<unknown>;
   handle: QueryHandle;
@@ -796,7 +799,19 @@ export class ClaudeCode implements Backend {
     this.resumable = loadResumable(config.statePath);
   }
 
-  async converse(turn: Turn): Promise<AsyncIterable<Event>> {
+  async converse(input: Turn): Promise<AsyncIterable<Event>> {
+    const turn = { ...input };
+    if (isReservedHouseSession(turn.sessionId)) {
+      throw new Error('claudecode: reserved household session');
+    }
+    return this.runTurn(turn);
+  }
+
+  async [houseDispatch](request: HouseDispatch, signal?: AbortSignal): Promise<AsyncIterable<Event>> {
+    return this.runTurn(houseTurn(request, signal));
+  }
+
+  private async runTurn(turn: Turn): Promise<AsyncIterable<Event>> {
     const timing = new TurnTiming(this.now, turn);
     try {
       if (turn.sessionId === '') {
@@ -829,6 +844,9 @@ export class ClaudeCode implements Backend {
 
   /** Starts the voice child at token time without queuing a synthetic turn. */
   async prestartVoiceSession(sessionId: string): Promise<boolean> {
+    if (isReservedHouseSession(sessionId)) {
+      throw new Error('claudecode: reserved household session');
+    }
     if (this.config.voiceGateway === undefined) {
       return false;
     }
@@ -864,6 +882,9 @@ export class ClaudeCode implements Backend {
    * maxSessions. Resolves once the spawn settles and rejects if the spawn fails.
    */
   async prepare(request: PrepareRequest): Promise<void> {
+    if (selectsHouseSession(request) || selectsHouseSession(request.meta)) {
+      throw new Error('claudecode: reserved household session');
+    }
     if (request.meta.surface !== HOUSEHOLD_SURFACE) {
       throw new Error('claudecode: prepare requires the home-assistant surface');
     }
@@ -916,6 +937,14 @@ export class ClaudeCode implements Backend {
         throw new Error('claudecode: session closed during turn start');
       }
       return this.startTurn(turn, timing);
+    }
+    if (isReservedHouseSession(turn.sessionId)) {
+      const identity = JSON.stringify([turn.meta?.satellite, turn.meta?.device, turn.meta?.area]);
+      if (session.houseIdentity !== undefined && session.houseIdentity !== identity) {
+        release();
+        throw new Error('claudecode: mismatched household identity');
+      }
+      session.houseIdentity = identity;
     }
     session.context.current = { sessionId: turn.sessionId, meta: turn.meta ?? {} };
     if (turn.meta?.surface !== undefined) {
@@ -1334,7 +1363,8 @@ export class ClaudeCode implements Backend {
    * starting session under this sessionId.
    */
   private adoptable(prepared: Turn, turn: Turn): boolean {
-    return turn.meta?.surface === HOUSEHOLD_SURFACE &&
+    return !isReservedHouseSession(turn.sessionId) &&
+      turn.meta?.surface === HOUSEHOLD_SURFACE &&
       !this.resumable.has(turn.sessionId) &&
       turn.effort === prepared.effort &&
       turn.model === prepared.model;
@@ -1412,7 +1442,10 @@ export class ClaudeCode implements Backend {
     const toolUses = new ToolUseOrder();
     const options = buildOptions(
       config,
-      () => context.current ?? { sessionId, meta: {} },
+      () => context.current ?? {
+        sessionId,
+        meta: isReservedHouseSession(sessionId) ? { surface: HOUSEHOLD_SURFACE } : {},
+      },
       this.resumable.get(sessionId),
       turn.meta,
       async (toolUseID) => {
@@ -1494,7 +1527,7 @@ export class ClaudeCode implements Backend {
   }
 
   private recordResume(sessionId: string, cliUuid: string): void {
-    if (cliUuid === '' || this.resumable.get(sessionId) === cliUuid) {
+    if (isReservedHouseSession(sessionId) || cliUuid === '' || this.resumable.get(sessionId) === cliUuid) {
       return;
     }
     this.resumable.set(sessionId, cliUuid);
@@ -1542,11 +1575,20 @@ function loadResumable(statePath: string | undefined): Map<string, string> {
     throw new Error(`claudecode: parsing state ${statePath}: not an object`);
   }
   const map = new Map<string, string>();
+  const reservedUuids = new Set<string>();
   for (const [key, value] of Object.entries(parsed)) {
     if (typeof value !== 'string') {
       throw new Error(`claudecode: parsing state ${statePath}: non-string uuid for ${key}`);
     }
-    map.set(key, value);
+    if (isReservedHouseSession(key)) {
+      reservedUuids.add(value);
+    } else {
+      map.set(key, value);
+    }
+  }
+  // An ordinary alias must not reopen a legacy household transcript.
+  for (const [key, uuid] of map) {
+    if (reservedUuids.has(uuid)) map.delete(key);
   }
   return map;
 }
