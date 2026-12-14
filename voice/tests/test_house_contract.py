@@ -57,10 +57,9 @@ class HouseContract(unittest.TestCase):
         self.assertEqual(phone.speech, house.speech)
         self.assertEqual(profiles.STYLE_PATH.name, "spoken-style.txt")
         self.assertEqual(profiles.STYLE_MARKER, "{{SPOKEN_STYLE}}")
-        with self.assertRaises(RuntimeError):
-            profiles.load_style()
-        with self.assertRaises(RuntimeError):
-            profiles.render(profiles.STYLE_MARKER, "short", house)
+        style = profiles.load_style()
+        self.assertEqual(style, profiles.STYLE_PATH.read_text(encoding="utf-8").strip())
+        self.assertEqual(profiles.render(profiles.STYLE_MARKER, style, house), style)
 
         identity, mic, routing = adapter_example()
         admission, speaker = worker_example(identity, mic, routing, identity)
