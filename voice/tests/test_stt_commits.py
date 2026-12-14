@@ -609,10 +609,12 @@ class StreamHandoffTest(ScribeCommitTestCase):
         self.assertEqual(second.flushes, [30.0, 35.0])
 
     async def test_build_stt_without_a_cadence_still_opens_streams(self):
+        from voice.profiles import SpeechSettings, english_settings
+
         namespace = _exec(
             [_top_level("CommitSTT"), _top_level("build_stt")],
             {"elevenlabs": SimpleNamespace(STT=FakeScribe), "ScribeCommitController": object,
-             "Any": Any, "STT_MODEL": "scribe", "STT_SERVER_VAD": {}},
+             "Any": Any, "SpeechSettings": SpeechSettings, "english_settings": english_settings, "STT_SERVER_VAD": {}},
         )
         scribe = namespace["build_stt"]("key", ("Mentat",))
         opened = scribe.stream()

@@ -30,9 +30,19 @@ class VoiceEnvironmentSourceContractTest(unittest.TestCase):
         agent = ast.parse((voice_dir / "agent.py").read_text())
         local_modules = _local_agent_modules(agent, voice_dir)
 
+        self.assertIn("profiles", local_modules)
+        pending = list(local_modules)
+        while pending:
+            module = pending.pop()
+            tree = ast.parse((voice_dir / f"{module}.py").read_text())
+            found = _local_agent_modules(tree, voice_dir) - local_modules
+            pending.extend(found)
+            local_modules.update(found)
+
         module_paths = {f"../voice/{module}.py" for module in local_modules}
         nix_source = (root / "nix" / "module.nix").read_text()
         voice_source = nix_source.split("voiceSource =", 1)[1].split("# Keep the public front", 1)[0]
+        self.assertIn("../voice/spoken-style.txt", voice_source.split())
         missing_production = module_paths - set(re.findall(r"\.\./voice/[A-Za-z0-9_]+\.py", voice_source))
         self.assertFalse(missing_production, f"production voiceSource omits {sorted(missing_production)}")
 
@@ -43,6 +53,7 @@ class VoiceEnvironmentSourceContractTest(unittest.TestCase):
             if isinstance(node, ast.Assign)
             and any(isinstance(target, ast.Name) and target.id == "voice_files" for target in node.targets)
         )
+        self.assertIn("spoken-style.txt", ast.literal_eval(voice_files))
         staged_files = {name for name in ast.literal_eval(voice_files) if name.endswith(".py")}
         missing_staging = {f"{module}.py" for module in local_modules} - staged_files
         self.assertFalse(missing_staging, f"live-eval staging omits {sorted(missing_staging)}")

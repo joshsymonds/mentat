@@ -1802,14 +1802,14 @@ class DevStack:
         )
         self._run(
             self._transport.scp_command(
-                "-r", str(package / "src"), str(package / "node_modules"),
+                "-r", str(package / "src"), str(package / "voice"), str(package / "node_modules"),
                 str(package / "package.json"), str(self.checkout / "prompt.md"),
                 f"{self.remote}:{shared}/mentat/",
             ),
             check=True, capture_output=True, text=True,
         )
         voice_files = [
-            "agent.py", "persona.md", "preconnect.py", "request.py", "stream.py", "voices.py",
+            "agent.py", "persona.md", "profiles.py", "spoken-style.txt", "preconnect.py", "request.py", "stream.py", "voices.py",
             "caller.py",
         ]
         self._run(

@@ -38,6 +38,15 @@ const DEFAULT_LISTEN = '127.0.0.1:8484';
 const DEFAULT_MAX_SESSIONS = 16;
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 
+function renderPrompt(template: string): string {
+  const marker = '{{SPOKEN_STYLE}}';
+  if (!template.includes(marker)) return template;
+  const style = readFileSync(new URL('../voice/spoken-style.txt', import.meta.url), 'utf8').trim();
+  const rendered = template.replace(marker, () => style);
+  if (!style || rendered.includes(marker)) throw new Error('Invalid spoken style or repeated marker');
+  return rendered;
+}
+
 export function loadConfig(env: Record<string, string | undefined>): Config {
   const bin = env.MENTAT_CLAUDE_BIN;
   if (bin === undefined || bin === '') {
@@ -115,7 +124,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     ...(env.MENTAT_MODEL !== undefined && { model: env.MENTAT_MODEL }),
     voiceModel: env.MENTAT_VOICE_MODEL ?? 'chatgpt/sol-fast',
     ...(env.MENTAT_EFFORT !== undefined && { effort: parseEffort(env.MENTAT_EFFORT) }),
-    ...(env.MENTAT_SYSTEM_PROMPT !== undefined && { systemPrompt: env.MENTAT_SYSTEM_PROMPT }),
+    ...(env.MENTAT_SYSTEM_PROMPT !== undefined && { systemPrompt: renderPrompt(env.MENTAT_SYSTEM_PROMPT) }),
     ...(env.MENTAT_MEMORY_DIR !== undefined && { memoryDir: env.MENTAT_MEMORY_DIR }),
     ...(env.MENTAT_MCP_CONFIG !== undefined && {
       mcpServers: resolveMcpServers(env.MENTAT_MCP_CONFIG),
