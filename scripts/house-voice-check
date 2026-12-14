@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# == 1 ]] || { echo "expected one check mode" >&2; exit 2; }
+python=python3
+case "$1" in
+  R1|R2|style|rooms|responses)
+    python="$(nix build --offline .#voice-env --no-link --print-out-paths)/bin/python3" ;;
+esac
+"$python" - "$1" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+# Each suite runs in full. Required titles are checked against results, never
+# passed as a combined regex that can succeed on just one matching branch.
+modes = {
+    "interfaces": (["house-contract"], ["house_contract"]),
+    "style": (["house-style"], ["house_profiles"]),
+    "rooms": ([], ["house_rooms"]),
+    "responses": ([], ["house_responses"]),
+    "server": (["house-session"], []),
+}
+modes["R1"] = (["house-style", "haprompt", "mcp", "policy"],
+               ["house_profiles", "instructions", "request", "captions",
+                "agent_source", "stream", "voice_env_source"])
+modes["R2"] = (["house-contract", "house-session", "server", "prepare",
+                "voicetoken", "policy", "claudecode", "config", "wire"],
+               ["house_contract", "house_rooms", "house_responses"])
+required = {
+    "house-contract": ["reserved house session contract",
+                       "adapter and worker admission projection agree"],
+    "house_contract": ["test_adapter_worker_contract_examples",
+                       "test_profile_and_response_interfaces"],
+    "instructions": ["test_voice_card_split_and_spoken_style_are_preserved"],
+    "request": ["test_turn_request_json_is_pinned"],
+    "captions": ["test_preview_precedes_audio_and_does_not_count_as_played"],
+    "agent_source": ["test_agent_uses_scribe_transcription_and_elevenlabs_http_stream_adapter",
+                     "test_voice_mode_result_updates_call_local_stt_and_tts_or_rolls_back"],
+    "voice_env_source": ["test_every_local_agent_module_is_in_both_worker_sources"],
+    "mcp": ["returns validated voice mode requests and errors for invalid language inputs"],
+    "policy": ["allows set_voice_mode on the voice surface and preserves its input"],
+    "claudecode": ["never loads user settings or skills", "allowlists, never inherits",
+                   "reuses one child across turns and respawns with resume after death"],
+    "haprompt": ["ha prompt: a home-assistant spawn appends the reference under its heading, expanding the bearer token from env"],
+    "prepare": ["prepare spawns one house session, and a second prepare is a no-op"],
+    "server": ["streams a turn as NDJSON lines"],
+    "voicetoken": ["signs the required LiveKit access-token claims with HS256"],
+    "config": ["requires the claude binary path (no PATH fallback)"],
+    "wire": ["encodes text deltas"],
+}
+
+def verify(name, passed):
+    missing = set(required.get(name, [])) - set(passed)
+    if not passed or missing:
+        raise SystemExit(f"{name}: zero passes or missing required cases {sorted(missing)}")
+    print(f"{name}: {len(passed)} passed, 0 skipped", flush=True)
+
+mode = sys.argv[1]
+if mode not in modes:
+    raise SystemExit(f"unknown mode {mode}")
+ts, py = modes[mode]
+files = {Path(f"test/{name}.test.ts"): name for name in ts}
+modules = {Path(f"voice/tests/test_{name}.py"): name for name in py}
+for path in [*files, *modules]:
+    if not path.is_file():
+        raise SystemExit(f"missing required suite {path}")
+
+if files:
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "results.json"
+        subprocess.run(["node_modules/.bin/vitest", "run", "--reporter=verbose",
+                        "--reporter=json", f"--outputFile.json={report}", *files], check=True)
+        results = json.loads(report.read_text())["testResults"]
+        for path, name in files.items():
+            suite, = (r for r in results if Path(r["name"]).resolve() == path.resolve())
+            cases = suite["assertionResults"]
+            if any(case["status"] != "passed" for case in cases):
+                raise SystemExit(f"{path}: skipped or unsuccessful case")
+            verify(name, [case["title"] for case in cases])
+
+class Results(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed = []
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed.append(test.id().split(".")[-1])
+
+for path, name in modules.items():
+    suite = unittest.defaultTestLoader.loadTestsFromName(".".join(path.with_suffix("").parts))
+    result = unittest.TextTestRunner(verbosity=2, resultclass=Results).run(suite)
+    if not result.wasSuccessful() or result.testsRun != len(result.passed) or result.skipped:
+        raise SystemExit(f"{path}: skipped or unsuccessful case")
+    verify(name, result.passed)
+PY
