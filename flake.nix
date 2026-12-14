@@ -249,6 +249,8 @@
       # it gets its own identity: under the daemon's UID a compromised agent
       # would inherit /var/lib/mentat — the SDK's ~/.claude and the session
       # state — for free.
+      assert lib.assertMsg (observed.voiceService.CPUWeight == 1000)
+        "voice worker must have elevated CPU scheduling weight";
       assert lib.assertMsg (observed.voiceService.DynamicUser or false)
         "voice unit must run under its own identity (DynamicUser)";
       assert lib.assertMsg

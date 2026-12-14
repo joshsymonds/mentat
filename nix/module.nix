@@ -410,6 +410,9 @@ in {
         Restart = "always";
         RestartSec = "5s";
 
+        # Give real-time audio a larger share than competing build services
+        # under contention. Idle voice capacity remains available to builds.
+        CPUWeight = 1000;
         EnvironmentFile = cfg.voice.environmentFile;
         LoadCredential = lib.optional (cfg.voice.privateContextFile != null)
           "private:${cfg.voice.privateContextFile}";

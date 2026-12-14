@@ -1347,11 +1347,20 @@ async def entrypoint(ctx: JobContext) -> None:
     await session.start(agent=agent)
 
 
+def voice_worker_load(worker: agents.AgentServer) -> float:
+    """Keep the first call available even when unrelated builds saturate the host."""
+    # Keep LiveKit's moving CPU average warm. Once a call is running, normal
+    # load shedding protects it from additional concurrent calls.
+    load = WorkerOptions.load_fnc(worker)
+    return load if worker.active_jobs else 0.0
+
+
 if __name__ == "__main__":
     agents.cli.run_app(
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
+            load_fnc=voice_worker_load,
             host="127.0.0.1",
             port=int(os.environ.get("MENTAT_VOICE_HTTP_PORT", "8482")),
         )

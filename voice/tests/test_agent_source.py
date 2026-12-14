@@ -25,6 +25,26 @@ def _stt_language_helper(tree):
 
 
 class AgentSourceContractTest(unittest.TestCase):
+    def test_idle_worker_accepts_first_call_under_build_load(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "agent.py").read_text())
+        helper = next(node for node in tree.body if getattr(node, "name", "") == "voice_worker_load")
+        options = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "WorkerOptions"
+        )
+        load = Mock(side_effect=[0.99, 0.96, 0.25, 0.98])
+        namespace = {"WorkerOptions": SimpleNamespace(load_fnc=load), "agents": SimpleNamespace(AgentServer=object)}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), "agent.py", "exec"), namespace)
+        callback = namespace[next(kw.value.id for kw in options.keywords if kw.arg == "load_fnc")]
+        worker = SimpleNamespace(active_jobs=[])
+        self.assertEqual(callback(worker), 0.0)
+        worker.active_jobs.append(object())
+        self.assertEqual(callback(worker), 0.96)
+        self.assertEqual(callback(worker), 0.25)
+        worker.active_jobs.clear()
+        self.assertEqual(callback(worker), 0.0)
+        load.assert_called_with(worker)
+
     def test_front_agent_does_not_assign_livekit_agent_reserved_attributes(self):
         agent_path = Path(__file__).resolve().parents[1] / "agent.py"
         tree = ast.parse(agent_path.read_text())
