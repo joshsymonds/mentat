@@ -32,7 +32,7 @@ function prompts(...texts: string[]) {
   return texts.map(text => [{ type: 'text', text }]);
 }
 
-function setup(statePath?: string) {
+function setup(statePath?: string, { endFirstChild = false } = {}) {
   const children: { options: Options; inputs: unknown[] }[] = [];
   const interrupt = vi.fn(() => Promise.resolve());
   const policy = vi.fn(turnPolicy(nullLogger));
@@ -48,6 +48,7 @@ function setup(statePath?: string) {
         async *[Symbol.asyncIterator]() {
           for await (const input of prompt) {
             inputs.push(input.message.content);
+            if (endFirstChild && index === 1) return;
             yield { ...result, session_id: `child-${String(index)}` };
           }
         },
@@ -149,6 +150,27 @@ it('ordinary resume and prestart cannot reach reserved sessions', async () => {
   const restarted = setup(path);
   await finish(restarted.backend.converse({ sessionId: 'ha-old', text: 'again', meta }));
   expect(restarted.children[0]?.options.resume).toBe('child-3');
+});
+
+it('never replays an uncertain household dispatch', async () => {
+  const { backend, children } = setup(undefined, { endFirstChild: true });
+  const stream = await dispatchHousehold(backend, request);
+  const events: Event[] = [];
+  await expect((async () => {
+    for await (const event of stream) events.push(event);
+  })()).rejects.toThrow('claudecode: session ended mid-turn');
+  expect(events.map(event => event.kind)).not.toContain('done');
+  const original = prompts('[spoken in: Kitchen]\nLights on');
+  expect(children.map(child => child.inputs)).toEqual([original]);
+
+  await finish(dispatchHousehold(backend, { admission, text: 'Lights off' }));
+  expect(children.map(child => child.inputs)).toEqual([original, prompts('[spoken in: Kitchen]\nLights off')]);
+});
+
+it('ordinary HA retains one retry after an empty child stream', async () => {
+  const { backend, children } = setup(undefined, { endFirstChild: true });
+  await finish(backend.converse({ sessionId: 'ha-local', meta, text: 'ordinary' }));
+  expect(children.map(child => child.inputs)).toEqual([prompts('ordinary'), prompts('ordinary')]);
 });
 
 it('internal household dispatch binds trusted context per turn', async () => {

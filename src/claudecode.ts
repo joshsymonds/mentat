@@ -987,11 +987,10 @@ export class ClaudeCode implements Backend {
           if (session.closed) {
             throw new Error('claudecode: session closed during turn');
           }
-          if (messagesRead === 0 && !retried) {
-            // The child died between turns: nothing of this turn was
-            // processed, so respawn with resume and replay it — the Go
-            // version's dead-session path. One retry only; a child that
-            // dies instantly on respawn is a real error.
+          // An empty stream can mean the child died between turns, but it
+          // may already have acted on the prompt. Only ordinary sessions
+          // retry once with resume. Household dispatches must never replay.
+          if (messagesRead === 0 && !retried && !isReservedHouseSession(sessionId)) {
             this.logger.warn('claudecode: child died between turns, respawning', {
               session_id: sessionId,
             });
