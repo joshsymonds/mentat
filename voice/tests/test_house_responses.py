@@ -9,6 +9,25 @@ from voice.house_contract import (
 from voice.house_responses import Final, Local, Session, start, transition
 
 
+def offline_examples(doc):
+    lines = doc.splitlines()
+    heading = "## Offline examples"
+    if lines.count(heading) != 1:
+        raise ValueError("Expected one Offline examples section")
+    section = []
+    for line in lines[lines.index(heading) + 1:]:
+        if line.startswith("## "):
+            break
+        section.append(line)
+    fences = [i for i, line in enumerate(section) if line.lstrip().startswith("```")]
+    if [section[i] for i in fences] != ["```python", "```"] * 2:
+        raise ValueError("Expected two complete Python examples")
+    blocks = ["\n".join(section[a + 1:b]) for a, b in zip(fences[::2], fences[1::2])]
+    if any(not block.strip() for block in blocks):
+        raise ValueError("Empty response example")
+    return blocks
+
+
 def clock():
     return 10.0
 
@@ -147,12 +166,21 @@ class HouseResponses(unittest.TestCase):
         self.assertEqual(transition(reply, replace(self.audio, interaction_id=self.other),
                                     state=other, clock=clock), reply)
 
+    def test_offline_examples_exclude_other_sections(self):
+        other = "## Admission\n```python\nother()\n```\n"
+        examples = "## Offline examples\n```python\nadapter()\n```\n```python\nworker()\n```\n"
+        self.assertEqual(offline_examples(other + examples + other), ["adapter()", "worker()"])
+        for invalid in (other, examples * 2, examples.rstrip("`\n"),
+                        examples + "```python\nextra()\n```\n"):
+            with self.assertRaises(ValueError):
+                offline_examples(invalid)
+
     def test_both_endpoint_examples_round_trip(self):
         doc = (Path(__file__).parents[1] / "house-protocol.md").read_text()
-        adapter, worker = doc.split("```python\n")[1:]
+        adapter, worker = offline_examples(doc)
         namespace = {}
         for block in (adapter, worker):
-            exec(block.split("```")[0], namespace)
+            exec(block, namespace)
         dispatch = namespace["dispatch"]
         self.assertEqual(dispatch.admission.expected, namespace["expected"])
         self.assertEqual(dispatch.final.text, "What is for dinner?")
