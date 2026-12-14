@@ -2,6 +2,7 @@ package gg.savecraft.mentat
 
 import androidx.test.platform.app.InstrumentationRegistry
 import gg.savecraft.mentat.core.HttpTokenEndpoint
+import gg.savecraft.mentat.session.voiceRoomOverrides
 import io.livekit.android.LiveKit
 import io.livekit.android.room.Room
 import io.livekit.android.room.datastream.StreamTextOptions
@@ -21,24 +22,19 @@ import org.junit.Test
 
 class LiveSessionTest {
     @Test
+    fun joinsAgentAudioOverWebRtc() = runBlocking {
+        // A signaling connection alone can succeed even when all ICE checks fail.
+        withAgentAudio { room -> assertTrue(room.state == Room.State.CONNECTED) }
+    }
+
+    @Test
     fun joinsAgentAndReceivesTranscriptionAfterChatMessage() = runBlocking {
         val testScope = this
-        val room = LiveKit.create(InstrumentationRegistry.getInstrumentation().targetContext)
-        try {
-            val endpoint = requireTokenEndpoint()
-            val grant = stage(TOKEN_FETCH_STAGE) {
-                withContext(Dispatchers.IO) {
-                    HttpTokenEndpoint(endpoint).fetch()
-                }
-            }
+        withAgentAudio { room ->
             val transcription = CompletableDeferred<String>()
             room.registerTextStreamHandler(TRANSCRIPTION_TOPIC) { reader, _ ->
                 testScope.launch { transcription.complete(reader.flow.first()) }
             }
-
-            stage(CONNECT_STAGE) { room.connect(grant.url, grant.token) }
-            val agent = stage(AGENT_STAGE) { awaitAgent(room) }
-            stage(AUDIO_TRACK_STAGE) { awaitAudioTrack(agent) }
             stage(CHAT_STAGE) {
                 room.localParticipant
                     .sendText(CHAT_MESSAGE, StreamTextOptions(topic = CHAT_TOPIC))
@@ -46,6 +42,25 @@ class LiveSessionTest {
             }
             val reply = stage(TRANSCRIPTION_STAGE) { transcription.await() }
             assertTrue("$TRANSCRIPTION_STAGE produced an empty text stream", reply.isNotBlank())
+        }
+    }
+
+    private suspend fun withAgentAudio(check: suspend (Room) -> Unit) {
+        val room = LiveKit.create(
+            InstrumentationRegistry.getInstrumentation().targetContext,
+            overrides = voiceRoomOverrides(),
+        )
+        try {
+            val endpoint = requireTokenEndpoint()
+            val grant = stage(TOKEN_FETCH_STAGE) {
+                withContext(Dispatchers.IO) {
+                    HttpTokenEndpoint(endpoint).fetch()
+                }
+            }
+            stage(CONNECT_STAGE) { room.connect(grant.url, grant.token) }
+            val agent = stage(AGENT_STAGE) { awaitAgent(room) }
+            stage(AUDIO_TRACK_STAGE) { awaitAudioTrack(agent) }
+            check(room)
         } finally {
             room.disconnect()
             room.release()

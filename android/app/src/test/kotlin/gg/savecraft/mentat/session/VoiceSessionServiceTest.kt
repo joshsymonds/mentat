@@ -132,6 +132,16 @@ class VoiceSessionServiceTest {
     }
 
     @Test
+    fun disconnectBeforeRoomConnectedFailsInsteadOfHanging() = runBlocking {
+        val liveKit = FakeLiveKitSession()
+        val service = controller(liveKit)
+        service.start()
+        assertEquals(SessionState.Connecting, service.state.value)
+        liveKit.events.emit(LiveKitEvent.Disconnected("CONNECTION_TIMEOUT", graceful = false))
+        assertEquals(SessionState.Failed("CONNECTION_TIMEOUT"), service.state.value)
+    }
+
+    @Test
     fun connectionFailureFailsTheSession() = runBlocking {
         val liveKit = FakeLiveKitSession(connectFailure = IllegalStateException("connection refused"))
         val service = controller(liveKit)

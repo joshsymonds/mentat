@@ -24,6 +24,13 @@ import kotlinx.coroutines.runBlocking
 @Config(sdk = [35])
 class LiveKitSessionTest {
     @Test
+    fun voiceMediaUsesAndroidRoutingForTheTailnet() {
+        val options = checkNotNull(voiceRoomOverrides().peerConnectionFactoryOptions)
+        assertTrue(options.disableNetworkMonitor)
+        assertFalse(options.disableEncryption)
+    }
+
+    @Test
     fun listeningChimeUsesAssistantAudioUsage() = runBlocking {
         var player: MediaPlayer? = null
         ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(1_000, 0) }

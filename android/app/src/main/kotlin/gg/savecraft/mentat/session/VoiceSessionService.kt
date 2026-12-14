@@ -290,6 +290,10 @@ internal class VoiceSessionController(
         if (ending) {
             return
         }
+        if (event is LiveKitEvent.Disconnected && state.value == SessionState.Connecting) {
+            transition(SessionEvent.ConnectFailed(event.reason))
+            return
+        }
         if (event is LiveKitEvent.Disconnected && event.graceful) {
             end(disconnect = false)
             return

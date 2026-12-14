@@ -7,6 +7,8 @@ import gg.savecraft.mentat.R
 import gg.savecraft.mentat.core.SessionEvent
 import gg.savecraft.mentat.core.TranscriptSegment
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
+import livekit.org.webrtc.PeerConnectionFactory
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.audio.withPreconnectAudio
@@ -77,10 +79,18 @@ interface LiveKitSession {
     }
 }
 
+internal fun voiceRoomOverrides() = LiveKitOverrides(
+    // Android's WebRTC network monitor can pin ICE sockets to physical Wi-Fi
+    // and omit the Tailscale tunnel. Let Android route them like signaling.
+    peerConnectionFactoryOptions = PeerConnectionFactory.Options().apply {
+        disableNetworkMonitor = true
+    },
+)
+
 class AndroidLiveKitSession(context: Context) : LiveKitSession {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val room: Room = LiveKit.create(appContext)
+    private val room: Room = LiveKit.create(appContext, overrides = voiceRoomOverrides())
     private val mutableEvents = MutableSharedFlow<LiveKitEvent>(extraBufferCapacity = 8)
     private val mutableTranscripts = MutableSharedFlow<TranscriptSegment>(extraBufferCapacity = 8)
     private var disconnected = false
@@ -200,6 +210,10 @@ class AndroidLiveKitSession(context: Context) : LiveKitSession {
         is RoomEvent.Connected -> LiveKitEvent.Connected
         is RoomEvent.Reconnecting -> LiveKitEvent.Reconnecting
         is RoomEvent.Reconnected -> LiveKitEvent.Reconnected
+        is RoomEvent.FailedToConnect -> LiveKitEvent.Disconnected(
+            reason = error.message ?: "Unable to connect to voice session",
+            graceful = false,
+        )
         is RoomEvent.Disconnected -> {
             disconnected = true
             LiveKitEvent.Disconnected(
