@@ -1,0 +1,359 @@
+"""Offline interaction tests. All synchronization uses queues and event-loop turns."""
+
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID
+
+from voice.house_channel import DaemonEvent
+from voice.house_contract import (Cancel, Mic, Progress, Speaker, Teardown, adapter_example,
+                                  worker_example)
+from voice.house_ports import Conversation, Onset, Ports, Segment
+from voice.house_responses import Final, Local
+from voice.house_worker import TurnController
+from voice.profiles import household_instructions
+from voice.tests.test_captions import Speaker as PhoneSpeaker, enable_early_captions, io, rtc
+
+
+async def until(predicate):
+    loop = asyncio.get_running_loop()
+    for _ in range(40):
+        checkpoint = loop.create_future()
+        loop.call_soon(checkpoint.set_result, None)
+        await checkpoint
+        if predicate():
+            return
+    raise AssertionError("expected event did not arrive")
+
+
+class Speech:
+    def __init__(self):
+        self.queue = asyncio.Queue()
+        self.words = []
+        self.number = 0
+        self.frames = []
+        self.close = AsyncMock()
+
+    async def push(self, frame):
+        self.frames.append(frame)
+        token = frame.pcm_s16le.decode("utf-16le")
+        if token == "echo":
+            return
+        if not self.words:
+            self.queue.put_nowait(Onset(frame.interaction_id))
+        self.words.append(token.rstrip("."))
+        if token.endswith("."):
+            self.number += 1
+            self.queue.put_nowait(Final(frame.interaction_id, self.number, " ".join(self.words)))
+            self.words.clear()
+
+    async def events(self):
+        while True:
+            yield await self.queue.get()
+
+
+class Sink:
+    def __init__(self):
+        self.frames = []
+        self.buffer = []
+        self.reports = asyncio.Queue()
+        self.discards = []
+        self.close = AsyncMock()
+
+    async def enqueue(self, frame):
+        self.frames.append(frame)
+        self.buffer.append(frame)
+
+    async def discard(self, event):
+        self.discards.append(event)
+        self.buffer = [f for f in self.buffer if f.response_id != event.response_id]
+
+    async def progress(self):
+        while True:
+            yield await self.reports.get()
+
+
+class Synth:
+    def __init__(self):
+        self.generated = []
+        self.cancel = AsyncMock()
+        self.close = AsyncMock()
+        self.late = asyncio.Event()
+        self.returned = []
+
+    async def synthesize(self, response, text):
+        self.generated.append(text)
+        idx = ["First.", " Second.", " Third."].index(text)
+        if idx == 2:
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await self.late.wait()
+                self.returned.append(response)
+        frames = tuple(Speaker(response.interaction_id, n, n * 2, 24000,
+                               bytes([response.response_id.int]) * 4, response.response_id)
+                       for n in (2 * idx, 2 * idx + 1))
+        yield Segment(text, frames)
+
+
+class Daemon:
+    def __init__(self):
+        self.requests = []
+        self.text = "First. Second. Third."
+        self.events = []
+        self.cancel = AsyncMock()
+        self.close = AsyncMock()
+        self.teardown = AsyncMock()
+        self.late = []
+
+    async def stream(self, dispatch):
+        self.requests.append(dispatch)
+        queue = asyncio.Queue()
+        self.events.append(queue)
+        queue.put_nowait(dict(kind="text_delta", text=self.text))
+        while True:
+            try:
+                data = await queue.get()
+            except asyncio.CancelledError:
+                self.late.append(dispatch.response)
+                data = dict(kind="tool_result", tool="late", content="obsolete")
+                yield DaemonEvent(dispatch.response, (json.dumps(data) + "\n").encode())
+                return
+            yield DaemonEvent(dispatch.response, (json.dumps(data) + "\n").encode())
+
+
+class Interruption(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        identity, mic, routing = adapter_example()
+        admission, _ = worker_example(identity, mic, routing, identity)
+        self.key = identity.interaction_id
+        self.offset = 0
+        self.speech = Speech()
+        self.sink = Sink()
+        self.synth = Synth()
+        self.daemon = Daemon()
+        self.ha = Mock(decide=AsyncMock(return_value=Local.UNHANDLED))
+        ids = iter(UUID(int=i) for i in range(1, 30))
+        self.conversation = Conversation(admission, lambda: 1, ids.__next__)
+        self.worker = TurnController(self.conversation, Ports(
+            self.speech, self.ha, self.synth, self.sink, self.daemon, AsyncMock()))
+        self.addAsyncCleanup(self.worker.close)
+        self.addCleanup(self.synth.late.set)
+
+    async def mic(self, token):
+        pcm = token.encode("utf-16le")
+        await self.worker.receive(Mic(self.key, len(self.speech.frames), self.offset, 16000, pcm))
+        self.offset += len(pcm) // 2
+
+    async def turn(self, token="initial"):
+        expected = len(self.daemon.requests) + 1
+        await self.mic(token + ".")
+        await until(lambda: len(self.synth.generated) == expected * 3)
+        return self.daemon.requests[-1].response
+
+    def request(self):
+        text = self.daemon.requests[-1].final.text
+        self.assertTrue(text.startswith(household_instructions()))
+        self.assertNotIn("SMS", text)
+        self.assertNotIn("end_conversation", text)
+        return json.loads(text.splitlines()[-1])
+
+    async def played(self, response, count):
+        self.sink.reports.put_nowait(Progress(self.key, response.response_id, count))
+        await until(lambda: self.conversation.session.played_samples == count)
+
+    def cancelled(self, *responses):
+        expected = [Cancel(self.key, r.response_id) for r in responses]
+        for stop in (self.daemon.cancel, self.synth.cancel):
+            self.assertEqual([call.args[0] for call in stop.await_args_list], expected)
+        self.assertEqual(self.sink.discards, expected)
+
+    async def test_early_correction_keeps_first_words_and_cancels_only_its_response(self):
+        first = await self.turn()
+        await self.mic("actually")
+        await until(lambda: self.sink.discards)
+        self.cancelled(first)
+        self.assertFalse(self.sink.buffer)
+        self.assertEqual(self.daemon.late, [first])
+        second = await self.turn("outside")
+        self.assertEqual(self.request()["request"], "actually outside")
+        self.assertEqual(self.request()["previous"]["audible_prefix_estimate"], "")
+        self.assertEqual(len(self.daemon.requests), 2)
+        self.assertEqual([f.response_id for f in self.sink.buffer], [second.response_id] * 4)
+        print("early: first samples retained, corrections=1, cancelled replies=1")
+
+    async def test_late_correction_uses_only_confirmed_complete_segments(self):
+        first = await self.turn()
+        self.assertEqual(len(self.sink.frames), 4)
+        await self.played(first, 7)
+        await self.turn("instead")
+        previous = self.request()["previous"]
+        self.assertEqual(previous["audible_prefix_estimate"], "First.")
+        self.assertEqual(previous["progress"], "confirmed lower bound")
+        print("late: generated segments=3, queued samples=8, confirmed=7, estimated segments=1")
+
+    async def test_missing_progress_marks_uncertainty_without_inventing_hearing(self):
+        await self.turn()
+        second = await self.turn("change")
+        previous = self.request()["previous"]
+        self.assertEqual((previous["progress"], previous["audible_prefix_estimate"]),
+                         ("uncertain", ""))
+        await self.played(second, 4)
+        await self.played(second, None)
+        await self.turn("again")
+        previous = self.request()["previous"]
+        self.assertEqual((previous["progress"], previous["audible_prefix_estimate"]),
+                         ("uncertain", "First."))
+        print("missing and lost progress: uncertain, retained segments=0 and 1")
+
+    async def test_two_quick_corrections_fence_late_audio_and_dispatch_once_each(self):
+        blocked = asyncio.Event()
+        self.addCleanup(blocked.set)
+
+        async def slow_cancel(event):
+            await blocked.wait()
+
+        self.daemon.cancel.side_effect = slow_cancel
+        first = await self.turn()
+        second = await self.turn("second")
+        third = await self.turn("third")
+        self.synth.late.set()
+        await until(lambda: len(self.synth.returned) == 2)
+        for old in first, second:
+            await self.worker.receive(Progress(self.key, old.response_id, 8))
+            await self.worker.receive(Cancel(self.key, old.response_id))
+        self.assertEqual(self.conversation.session.confirmed, 0)
+        self.cancelled(first, second)
+        self.assertEqual([d.final.utterance for d in self.daemon.requests], [1, 2, 3])
+        self.assertEqual([f.pcm_s16le for f in self.sink.frames],
+                         [bytes([i]) * 4 for i in (1, 2, 3) for _ in range(4)])
+        self.assertEqual([f.response_id for f in self.sink.buffer], [third.response_id] * 4)
+        await self.worker.receive(Cancel(self.key, third.response_id))
+        blocked.set()
+        await self.worker.receive(Teardown(self.key))
+        self.cancelled(first, second, third)
+        self.daemon.teardown.assert_awaited_once_with(Teardown(self.key))
+        for resource in self.speech, self.daemon, self.synth, self.sink:
+            resource.close.assert_awaited_once()
+        print("rapid: corrections=2, dispatches per correction=1, late frames accepted=0")
+
+    async def test_echo_and_concurrent_phone_captions_never_authorize_interruption(self):
+        first = await self.turn()
+        output = io.AgentOutput(Mock(), Mock(), Mock())
+        speaker = PhoneSpeaker()
+        output.audio = speaker
+        room = Mock(spec=io.TextOutput)
+        output.transcription = room
+        playback = enable_early_captions(output)
+        self.addAsyncCleanup(playback.aclose)
+        await asyncio.gather(output.transcription.capture_text("Preview."), self.mic("echo"))
+        output.transcription.flush()
+        room.capture_text.assert_awaited_once_with("Preview.")
+        await output.audio.capture_frame(rtc.AudioFrame.create(24000, 1, 480))
+        output.audio.flush()
+        speaker.on_playback_started(created_at=1)
+        output.audio.clear_buffer()
+        cutoff = await output.audio.wait_for_playout()
+        self.assertEqual(cutoff.synchronized_transcript, "")
+        self.cancelled()
+        self.assertEqual(self.worker.active.response, first)
+        await self.turn("real")
+        self.cancelled(first)
+        self.assertNotIn("Preview", self.daemon.requests[-1].final.text)
+        self.assertEqual(self.request()["previous"]["audible_prefix_estimate"], "")
+        print("echo and phone preview: household cancellations=0, confirmed samples=0")
+
+    async def test_cancellation_before_and_after_tools_preserves_results_without_retry(self):
+        first = await self.turn()
+        self.daemon.events[-1].put_nowait(dict(kind="tool_start", tool="light"))
+        second = await self.turn("change")
+        self.assertIsNone(self.conversation.session.result(first))
+        self.assertEqual(self.request()["previous"]["actions"],
+                         [dict(tool="light", status="uncertain")])
+        for name, error in (("lamp", False), ("blind", True)):
+            queue = self.daemon.events[-1]
+            queue.put_nowait(dict(kind="tool_start", tool=name))
+            queue.put_nowait(dict(kind="tool_result", tool=name, content="result-" + name,
+                                  is_error=error))
+        await self.turn("next")
+        actions = self.request()["previous"]["actions"]
+        self.assertEqual(actions, [dict(tool="lamp", status="completed", content="result-lamp"),
+                                   dict(tool="blind", status="error", content="result-blind")])
+        self.assertEqual(self.request()["previous"]["stream"], "uncertain")
+        self.assertEqual(json.loads(self.conversation.session.result(second)), actions)
+        self.assertEqual(len(self.daemon.requests), 3)
+        self.cancelled(first, second)
+        print("tools: pending=uncertain, completed=1, errors=1, replays=0")
+
+    async def test_ha_local_or_uncertain_finals_never_reach_the_daemon(self):
+        pending = asyncio.Event()
+        answered = []
+
+        async def decide(final):
+            if final.utterance == 1:
+                await pending.wait()
+                answered.append(final)
+                return Local.UNHANDLED
+            if final.utterance == 5:
+                raise ConnectionError()
+            return {2: Local.HANDLED, 3: Local.UNCERTAIN, 4: None, 6: Local.UNHANDLED}[final.utterance]
+
+        self.ha.decide.side_effect = decide
+        for i in range(1, 6):
+            await self.mic(f"local{i}.")
+            await until(lambda: self.ha.decide.await_count == i)
+        pending.set()
+        await until(lambda: answered)
+        self.speech.queue.put_nowait(answered[0])
+        await self.turn("new")
+        self.assertEqual([call.args[0].utterance for call in self.ha.decide.await_args_list],
+                         list(range(1, 7)))
+        self.assertEqual([d.final.utterance for d in self.daemon.requests], [6])
+        print("HA: handled, uncertain, absent, failed, stale and duplicate dispatches=0")
+
+    async def test_completed_reply_requires_explicit_followup(self):
+        self.daemon.text = "First."
+        await self.mic("initial.")
+        await until(lambda: len(self.sink.frames) == 2)
+        first = self.daemon.requests[0]
+        self.daemon.events[0].put_nowait(dict(kind="done", done={"is_error": False}))
+        await self.played(first.response, 4)
+        await until(lambda: self.worker.active is None)
+        with self.assertRaises(PermissionError):
+            await self.mic("blocked.")
+        self.worker.allow_followup()
+        await self.mic("allowed.")
+        await until(lambda: len(self.daemon.requests) == 2)
+        self.assertIs(self.daemon.requests[1].admission, first.admission)
+        self.assertEqual(self.request(), dict(request="allowed", previous=None))
+        self.cancelled()
+
+    async def test_racing_start_cannot_emit_after_adapter_cancel(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        self.addCleanup(release.set)
+        returned = []
+        stream = self.daemon.stream
+
+        async def delayed(dispatch):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release.wait()
+            returned.append(dispatch.response)
+            yield DaemonEvent(dispatch.response, b'{"kind":"text_delta","text":"First."}\n')
+
+        self.daemon.stream = delayed
+        await self.mic("initial.")
+        await until(started.is_set)
+        response = self.worker.active.response
+        await self.worker.receive(Cancel(self.key, response.response_id))
+        self.daemon.stream = stream
+        await self.turn("new")
+        release.set()
+        await until(lambda: returned)
+        self.cancelled(response)
+        self.assertEqual(self.synth.generated, ["First.", " Second.", " Third."])
+        self.assertEqual(self.request()["previous"]["actions"], [dict(status="uncertain")])
