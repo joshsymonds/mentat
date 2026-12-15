@@ -1,0 +1,239 @@
+"""Conversation-local household Speech and Synthesis ports."""
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from uuid import UUID
+
+import aiohttp
+import numpy as np
+from livekit import rtc
+from livekit.agents import APIConnectOptions, stt, vad
+from livekit.plugins import elevenlabs, silero
+
+from voice import profiles
+from voice.house_contract import Cancel, Mic, Response, Speaker
+from voice.house_ports import Onset, Segment
+from voice.house_responses import Final
+
+RATE = 16000
+FRAME_BYTES = 640  # 20 ms
+NO_RETRY = APIConnectOptions(max_retry=0)
+
+
+async def bounded_close(*operations):
+    tasks = [asyncio.ensure_future(op) for op in operations]
+    done, pending = await asyncio.wait(tasks, timeout=2)
+    for task in pending:
+        task.cancel()
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    errors = [t.exception() for t in done if not t.cancelled() and t.exception()]
+    if pending:
+        raise TimeoutError("household cleanup stalled")
+    if errors:
+        raise errors[0]
+
+
+def pieces(text: str):
+    while len(text) > 100:
+        end = text.rfind(" ", 0, 100) + 1 or 100
+        yield text[:end]
+        text = text[end:]
+    if text:
+        yield text
+
+
+class HouseSpeech:
+    def __init__(self, interaction_id: UUID, failed: Callable[[], None]):
+        self.id = interaction_id
+        self.profile = profiles.household()
+        self.instructions = profiles.household_instructions()
+        self._failed = failed
+        self._resources = []
+        self._readers = []
+        self._events = asyncio.Queue(maxsize=32)
+        self._reference = b""
+        self._sequence = self._samples = 0
+        self._retired = set()
+        self._active = self._generation = None
+        self._closed = False
+        self._error = None
+
+    @classmethod
+    async def open(cls, interaction_id: UUID, api_key: str, failed: Callable[[], None]):
+        if not api_key or not api_key.strip():
+            raise ValueError("explicit speech credentials required")
+        self = cls(interaction_id, failed)
+        options = self.profile.speech
+        # The pinned dialogue endpoint only supports native speed.
+        if options.speed != 1.0:
+            raise ValueError("unsupported household speed")
+        self._http = aiohttp.ClientSession()
+        try:
+            recognizer = elevenlabs.STT(
+                api_key=api_key, model=options.stt_model, language_code=options.language,
+                server_vad={"vad_silence_threshold_secs": 1.0}, tag_audio_events=False,
+                sample_rate=RATE, enable_logging=False, http_session=self._http,
+            )
+            self._resources.append(recognizer)
+            self._tts = elevenlabs.TTS(
+                api_key=api_key, model=options.tts_model, voice_id=options.voice_id,
+                language=options.language, encoding="pcm_16000", enable_logging=False,
+                http_session=self._http,
+            )
+            self._resources.append(self._tts)
+            self._vad = silero.VAD.load().stream()
+            self._resources.append(self._vad)
+            self._scribe = recognizer.stream(conn_options=NO_RETRY)
+            self._resources.append(self._scribe)
+            self._readers = [asyncio.create_task(self._read(s)) for s in (self._vad, self._scribe)]
+            return self
+        except BaseException:
+            await self.close()
+            raise
+
+    def _check(self, event):
+        if self._closed or event.interaction_id != self.id or event.version != "house-v1":
+            raise ValueError("inactive or foreign speech stream")
+
+    async def _read(self, stream):
+        number = 0
+        try:
+            async for event in stream:
+                if self._closed:
+                    return
+                if stream is self._vad and event.type == vad.VADEventType.START_OF_SPEECH:
+                    self._events.put_nowait(Onset(self.id))
+                elif stream is self._scribe and event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    text = event.alternatives[0].text
+                    if text.strip():
+                        self._events.put_nowait(Final(self.id, number, text))
+                        number += 1
+            raise ConnectionError("speech stream ended")
+        except Exception as error:
+            if not self._closed:
+                self._error = error
+                self._failed()
+
+    async def events(self) -> AsyncIterator[Onset | Final]:
+        while not self._closed:
+            event = await self._events.get()
+            if event is None:
+                break
+            yield event
+        if self._error is not None:
+            raise self._error
+
+    def reference(self, frame: Speaker):
+        self._check(frame)
+        if frame.rate_hz != RATE or len(frame.pcm_s16le) > FRAME_BYTES:
+            raise ValueError("unexpected reference rate")
+        self._reference = (self._reference + frame.pcm_s16le)[-2 * RATE:]
+
+    def _echo(self, pcm):
+        # Reject strongly correlated copies even across packet boundaries.
+        if len(self._reference) < len(pcm):
+            return False
+        mic = np.frombuffer(pcm, "<i2").astype(float)
+        ref = np.frombuffer(self._reference, "<i2").astype(float)
+        energy = np.concatenate(([0.0], np.cumsum(ref * ref)))
+        power = energy[len(mic):] - energy[:-len(mic)]
+        return np.any(np.correlate(ref, mic)**2 > 0.95**2 * power * (mic @ mic))
+
+    async def push(self, frame: Mic):
+        self._check(frame)
+        pcm = frame.pcm_s16le
+        if (type(frame) is not Mic or frame.rate_hz != RATE or not 160 <= len(pcm) <= FRAME_BYTES
+                or (frame.sequence, frame.sample_offset) != (self._sequence, self._samples)):
+            raise ValueError("invalid processed microphone stream")
+        self._sequence += 1
+        self._samples += len(pcm) // 2
+        if self._echo(pcm):
+            pcm = bytes(len(pcm))
+        audio = rtc.AudioFrame(pcm, RATE, 1, len(pcm) // 2)
+        for stream in (self._vad, self._scribe):
+            # Pinned LiveKit push_frame uses an unbounded Chan and has no drain.
+            if stream._input_ch.qsize() >= 100:
+                raise BufferError("speech provider fell behind")
+            stream.push_frame(audio)
+
+    async def _segment(self, response, text, sequence, offset):
+        stream = self._tts.synthesize(text, conn_options=NO_RETRY)
+        pcm = bytearray()
+        try:
+            async for chunk in stream:
+                frame = chunk.frame
+                if (frame.sample_rate != RATE or frame.num_channels != 1
+                        or len(pcm) + frame.data.nbytes > 2 * RATE * 20):
+                    raise ValueError("invalid or excessive synthesis")
+                pcm.extend(frame.data.cast("B"))
+        finally:
+            await bounded_close(stream.aclose())
+        if not pcm:
+            raise ValueError("empty synthesis")
+        return Segment(text, tuple(
+            Speaker(self.id, sequence + i, offset + start // 2, RATE,
+                    bytes(pcm[start:start + FRAME_BYTES]), response.response_id)
+            for i, start in enumerate(range(0, len(pcm), FRAME_BYTES))
+        ))
+
+    async def synthesize(self, response: Response, text: str) -> AsyncIterator[Segment]:
+        self._check(response)
+        if type(response) is not Response or self._active or response.response_id in self._retired:
+            raise ValueError("invalid or overlapping generation")
+        if not text.strip():
+            raise ValueError("missing synthesis text")
+        self._active = response
+        sequence = offset = 0
+        try:
+            for piece in pieces(text):
+                if self._closed or response.response_id in self._retired:
+                    break
+                self._generation = asyncio.create_task(self._segment(response, piece, sequence, offset))
+                try:
+                    segment = await self._generation
+                except asyncio.CancelledError:
+                    if self._closed or response.response_id in self._retired:
+                        return
+                    raise
+                finally:
+                    if self._active == response:
+                        self._generation = None
+                if self._closed or response.response_id in self._retired:
+                    break
+                sequence += len(segment.frames)
+                offset += sum(len(f.pcm_s16le) // 2 for f in segment.frames)
+                yield segment
+        except Exception:
+            self._failed()
+            raise
+        finally:
+            self._retired.add(response.response_id)
+            if self._active == response:
+                self._active = None
+
+    async def cancel(self, event: Cancel):
+        self._check(event)
+        if type(event) is not Cancel:
+            raise ValueError("expected response cancellation")
+        self._retired.add(event.response_id)
+        if self._active and self._active.response_id == event.response_id:
+            generation = self._generation
+            self._active = self._generation = None
+            if generation:
+                generation.cancel()
+                await bounded_close(generation)
+
+    async def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        tasks = list(self._readers)
+        if self._generation:
+            self._generation.cancel()
+            tasks.append(self._generation)
+        for task in self._readers:
+            task.cancel()
+        while not self._events.empty():
+            self._events.get_nowait()
+        self._events.put_nowait(None)
+        await bounded_close(*tasks, self._http.close(), *(r.aclose() for r in self._resources))

@@ -216,6 +216,37 @@ once, check active response IDs before cancellation or delivery, and close
 on malformed frames, foreign identity, teardown or EOF. Codecs perform no
 I/O and grant no authority.
 
+## Room and speech callbacks
+
+Live admission remains disabled. A trusted host can construct one
+`HouseRoom.open` with the issuer registry, original grant, independent
+Observation, explicit speech key and two nonblocking callbacks. Capture a fresh
+snapshot of the room and peer attributes for each callback. Use the actual
+track or packet sender SID. On a single event loop deliver every membership
+change to `observe`, incoming Mic, Progress, Cancel and Teardown to `receive`,
+and disconnect to `close`. Never coalesce changes. Failure or overflow ends
+this interaction. The owner must also close its Conversation and daemon port.
+
+Use the room as Sink and HomeAssistant and its `speech` for both Speech and
+Synthesis. The host's `send` queues Speaker, Cancel and Teardown to the adapter
+and Final to HA. Bound that queue and raise on overflow. Return the exact
+Final with HA's Local outcome through `decision`, reporting UNCERTAIN on
+missing feedback. The `interrupted` callback forwards verified remote
+cancellation to the response owner. Only sink feedback supplies progress.
+
+Supply processed 16 kHz mono mic packets of 5–20 ms throughout playback.
+Highly correlated copies of recent speaker PCM become equal-duration silence
+before both Silero onset detection and continuous Scribe transcription.
+This synthetic echo check gives no hardware performance guarantee. Each
+nonempty Scribe final retains its original text and receives a sequence number.
+The household profile and shared instructions stay separate from phone state.
+
+Submit the response text once to synthesis. Each request covers at most
+100 characters and yields one complete segment with at most 20 seconds of
+16 kHz PCM in frames of at most 20 ms. Segment bounds come from actual
+sample counts. Cancellation fences subsequent segments and stops an active
+request. The pinned dialogue model runs at native speed.
+
 ## Interrupted household replies
 
 TurnController runs inside one admitted conversation. The adapter checks
