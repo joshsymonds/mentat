@@ -259,8 +259,13 @@ cancellation to the response owner. Only sink feedback supplies progress.
 Supply processed 16 kHz mono mic packets of 5–20 ms throughout playback.
 Highly correlated copies of recent speaker PCM become equal-duration silence
 before both Silero onset detection and continuous Scribe transcription.
-This synthetic echo check gives no hardware performance guarantee. Each
-nonempty Scribe final retains its original text and receives a sequence number.
+During playback and its two-second tail, VAD alone cannot cancel a reply.
+Scribe can confirm an interruption on a short correction such as “stop” or
+a two-word partial distinct from the recent reply. Partial text stays in the
+speech worker. An exact repeat of the speaker's words is ignored, except for
+explicit interruption cues. Other nonempty finals keep their original text
+and receive consecutive sequence numbers. These checks cannot distinguish
+every echo or a nearby TV from a person.
 The household profile and shared instructions stay separate from phone state.
 
 Submit the response text once to synthesis. Each request covers at most

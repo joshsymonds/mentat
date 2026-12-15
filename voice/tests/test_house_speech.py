@@ -126,6 +126,8 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([stream._input_ch.get_nowait() for _ in range(3)], [bytes(640), first, second])
         events = speech.events()
         speech._vad.output.put_nowait(SimpleNamespace(type=vad.VADEventType.START_OF_SPEECH))
+        speech._scribe.output.put_nowait(SimpleNamespace(
+            type=stt.SpeechEventType.INTERIM_TRANSCRIPT, alternatives=[SimpleNamespace(text="No")]))
         self.assertEqual(await anext(events), Onset(key))
         for text in ("No, wait", "the kitchen"):
             speech._scribe.output.put_nowait(SimpleNamespace(
@@ -147,6 +149,40 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await decision, Local.HANDLED)
         with self.assertRaises(ValueError):
             await room.decision(obs, final, Local.UNHANDLED)
+
+    async def test_playback_interruption_needs_words_distinct_from_reply(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        key = grant.identity.interaction_id
+        reply = Response(key, UUID(int=3))
+        stream = Stream()
+        stream.output.put_nowait(SimpleNamespace(frame=rtc.AudioFrame(bytes(640), 16000, 1, 320)))
+        stream.output.put_nowait(None)
+        with patch.object(elevenlabs.TTS, "synthesize", return_value=stream):
+            async for segment in speech.synthesize(reply, "Once upon a time, in a castle."):
+                await room.enqueue(segment.frames[0])
+
+        def transcript(kind, text):
+            speech._scribe.output.put_nowait(SimpleNamespace(
+                type=kind, alternatives=[SimpleNamespace(text=text)]))
+
+        # The satellite can feed a distorted copy back long enough to
+        # trigger both local VAD and a Scribe partial. Never route that text.
+        speech._vad.output.put_nowait(SimpleNamespace(type=vad.VADEventType.START_OF_SPEECH))
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Once upon")
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Once upon a time!")
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Make it")
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Make it shorter")
+        await asyncio.sleep(0)
+        self.assertEqual(speech._events.qsize(), 1)
+        self.assertEqual(await anext(speech.events()), Onset(key))
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Make it shorter")
+        self.assertEqual(await anext(speech.events()), Final(key, 0, "Make it shorter"))
 
     async def test_room_mutation_and_disconnect_close_only_the_affected_stream(self):
         grant, obs = self.issue()

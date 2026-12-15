@@ -1,6 +1,8 @@
 """Conversation-local household Speech and Synthesis ports."""
 
 import asyncio
+import re
+import time
 from collections.abc import AsyncIterator, Callable
 from uuid import UUID
 
@@ -24,6 +26,19 @@ else:
 RATE = 16000
 FRAME_BYTES = 640  # 20 ms
 NO_RETRY = APIConnectOptions(max_retry=0)
+# Allow for playout buffering and the recognizer's one-second commit delay.
+ECHO_TAIL = 2.0
+INTERRUPT_WORDS = {"stop", "no", "wait", "pause", "cancel", "actually", "enough"}
+
+
+def words(text):
+    return re.findall(r"\w+", text.casefold())
+
+
+def repeats_reply(tokens, spoken):
+    # Compare whole words, ignoring punctuation and sentence boundaries.
+    return bool(tokens and tokens[0] not in INTERRUPT_WORDS
+                and (" " + " ".join(tokens) + " ") in (" " + " ".join(spoken) + " "))
 
 
 async def bounded_close(*operations):
@@ -58,6 +73,10 @@ class HouseSpeech:
         self._readers = []
         self._events = asyncio.Queue(maxsize=32)
         self._reference = b""
+        self._spoken = []
+        self._next_segment = None
+        self._echo_until = 0.0
+        self._announced = False
         self._sequence = self._samples = 0
         self._retired = set()
         self._continuation = None
@@ -108,13 +127,28 @@ class HouseSpeech:
             async for event in stream:
                 if self._closed:
                     return
+                playing = time.monotonic() < self._echo_until
                 if stream is self._vad and event.type == vad.VADEventType.START_OF_SPEECH:
-                    self._events.put_nowait(Onset(self.id))
-                elif stream is self._scribe and event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    # Local VAD hears speaker bleed too. Keep feeding Scribe
+                    # throughout playback and confirm interruptions on words.
+                    if not playing:
+                        self._events.put_nowait(Onset(self.id))
+                elif stream is self._scribe and event.type in (
+                    stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT
+                ):
                     text = event.alternatives[0].text
-                    if text.strip():
-                        self._events.put_nowait(Final(self.id, number, text))
-                        number += 1
+                    tokens = words(text)
+                    echo = playing and repeats_reply(tokens, self._spoken)
+                    if event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT:
+                        if (playing and not self._announced and tokens and not echo
+                                and (len(tokens) >= 2 or tokens[0] in INTERRUPT_WORDS)):
+                            self._announced = True
+                            self._events.put_nowait(Onset(self.id))
+                    else:
+                        self._announced = False
+                        if text.strip() and not echo:
+                            self._events.put_nowait(Final(self.id, number, text))
+                            number += 1
             raise ConnectionError("speech stream ended")
         except Exception as error:
             if not self._closed:
@@ -135,6 +169,13 @@ class HouseSpeech:
         if frame.rate_hz != RATE or len(frame.pcm_s16le) > FRAME_BYTES:
             raise ValueError("unexpected reference rate")
         self._reference = (self._reference + frame.pcm_s16le)[-2 * RATE:]
+        now = time.monotonic()
+        if now >= self._echo_until:
+            self._spoken.clear()
+        self._echo_until = now + ECHO_TAIL
+        if self._next_segment and self._next_segment[:2] == (frame.response_id, frame.sequence):
+            self._spoken = (self._spoken + self._next_segment[2])[-64:]
+            self._next_segment = None
 
     def _echo(self, pcm):
         # Reject strongly correlated copies even across packet boundaries.
@@ -216,6 +257,9 @@ class HouseSpeech:
                         self._generation = None
                 if self._closed or response.response_id in self._retired:
                     break
+                # Only add text to the echo reference once its first frame
+                # is actually enqueued. Never compare against unsent segments.
+                self._next_segment = (response.response_id, sequence, words(segment.text))
                 sequence += len(segment.frames)
                 offset += sum(len(f.pcm_s16le) // 2 for f in segment.frames)
                 yield segment
@@ -246,6 +290,9 @@ class HouseSpeech:
         if self._closed:
             return
         self._closed = True
+        self._spoken.clear()
+        self._next_segment = None
+        self._reference = b""
         tasks = list(self._readers)
         if self._generation:
             self._generation.cancel()
