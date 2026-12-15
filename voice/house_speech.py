@@ -29,7 +29,7 @@ FRAME_BYTES = 640  # 20 ms
 NO_RETRY = APIConnectOptions(max_retry=0)
 # Allow for playout buffering and the recognizer's one-second commit delay.
 ECHO_TAIL = 2.0
-INTERRUPT_WORDS = {"stop", "no", "wait", "pause", "cancel", "actually", "enough"}
+INTERRUPT_WORDS = {"stop", "wait", "pause", "cancel", "actually", "enough"}
 ECHO_FILLERS = {"a", "an", "the", "um", "uh"}
 
 
@@ -37,20 +37,27 @@ def words(text):
     return re.findall(r"\w+", text.casefold())
 
 
-def repeats_reply(tokens, spoken, *, partial):
-    """Match an excerpt of the recent reply, including incomplete Scribe words."""
+def interruption(tokens):
+    # "No" alone and narrative phrases like "no one" are too ambiguous.
+    if tokens[:1] == ["no"]:
+        tokens = tokens[1:]
+    return bool(tokens and (tokens[0] in INTERRUPT_WORDS or tokens[:2] == ["make", "it"]))
+
+
+def repeats_reply(tokens, spoken):
+    """Match an excerpt of the recent reply, including a clipped last word."""
     if not tokens or not spoken:
         return False
     n = len(tokens)
     if n > len(spoken) + 1:
         return False
-    # An interim can end in the middle of a word. A single misspelling
+    # A transcript can end in the middle of a word. A single misspelling
     # also needs corroboration from another word in the same excerpt.
     for start in range(len(spoken) - n + 1):
         differences = []
         for i, word in enumerate(tokens):
             source = spoken[start+i]
-            if word == source or (partial and i == n-1 and source.startswith(word)):
+            if word == source or (n > 1 and i == n-1 and source.startswith(word)):
                 continue
             differences.append((word, source))
             if len(differences) > 1:
@@ -112,7 +119,6 @@ class HouseSpeech:
         self._next_segment = None
         self._echo_until = 0.0
         self._playing = None
-        self._announced = False
         self._sequence = self._samples = 0
         self._retired = set()
         self._continuation = None
@@ -170,28 +176,21 @@ class HouseSpeech:
                     # throughout playback and confirm interruptions on words.
                     if not recent:
                         self._events.put_nowait(Onset(self.id))
-                elif stream is self._scribe and event.type in (
-                    stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT
-                ):
+                elif stream is self._scribe and event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                    # A provisional cue can disappear on the very next update.
+                    # Only a committed correction may retire playing audio.
                     text = event.alternatives[0].text
                     tokens = words(text)
-                    partial = event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
-                    echo = recent and repeats_reply(tokens, self._spoken, partial=partial)
-                    # An unrelated partial or final must never stop playback.
-                    # Keep the original final intact, including the correction.
-                    cue = bool(tokens and (tokens[0] in INTERRUPT_WORDS
-                                           or tokens[:2] == ["make", "it"]))
-                    if partial:
-                        if recent and not self._announced and cue and not echo:
-                            self._announced = True
-                            self._events.put_nowait(Onset(self.id))
-                    else:
-                        self._announced = False
-                        if tokens and not echo and (not playing or cue):
-                            if cue:
-                                self._playing = None
-                            self._events.put_nowait(Final(self.id, number, text))
-                            number += 1
+                    if not tokens or (playing and not interruption(tokens)):
+                        continue
+                    if recent and repeats_reply(tokens, self._spoken):
+                        continue
+                    if playing:
+                        self.playback_ended()
+                    # Final already interrupts the active reply. A separate
+                    # Onset here would cancel before the correction is queued.
+                    self._events.put_nowait(Final(self.id, number, text))
+                    number += 1
             raise ConnectionError("speech stream ended")
         except Exception as error:
             if not self._closed:
@@ -223,7 +222,6 @@ class HouseSpeech:
 
     def playback_ended(self):
         self._playing = None
-        self._announced = False
 
     def _echo(self, pcm):
         # Reject strongly correlated copies even across packet boundaries.

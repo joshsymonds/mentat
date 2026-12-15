@@ -263,8 +263,10 @@ Supply processed 16 kHz mono mic packets of 5–20 ms throughout playback.
 Highly correlated copies of recent speaker PCM become equal-duration silence
 before both Silero onset detection and continuous Scribe transcription.
 During playback, including gaps between segments, Scribe must recognize
-an interruption cue at the start of a partial or final before the worker
-interrupts. Supported cues include “stop”, “wait”, “actually” and “make it”.
+an interruption cue at the start of the final transcript. Interim words
+can change and cannot retire audio. Supported cues include “stop”, “wait”,
+“actually” and “make it”. “No” must be followed by a cue, as in “no, wait”.
+This adds the recognizer’s end-of-speech delay to an intentional interruption.
 Other transcripts cannot start a turn while the reply plays. Once playback
 ends, ordinary follow-ups are allowed. VAD alone remains suppressed for
 two seconds after the last audio frame. Partial text stays in the worker.

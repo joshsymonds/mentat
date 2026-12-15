@@ -11,7 +11,7 @@ from livekit.plugins import elevenlabs, silero
 
 from voice import profiles
 from voice.house_contract import Approval, Admission, Cancel, Mic, Progress, Response, Speaker, Teardown
-from voice.house_ports import Observation, Onset
+from voice.house_ports import Observation
 from voice.house_responses import Final, Local
 from voice.house_room import HouseRoom
 from voice.house_rooms import ApprovedStart, HouseRooms, Participant
@@ -128,7 +128,8 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         speech._vad.output.put_nowait(SimpleNamespace(type=vad.VADEventType.START_OF_SPEECH))
         speech._scribe.output.put_nowait(SimpleNamespace(
             type=stt.SpeechEventType.INTERIM_TRANSCRIPT, alternatives=[SimpleNamespace(text="No")]))
-        self.assertEqual(await anext(events), Onset(key))
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
         for text in ("No, wait", "the kitchen"):
             speech._scribe.output.put_nowait(SimpleNamespace(
                 type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[SimpleNamespace(text=text)]))
@@ -184,10 +185,36 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Make it")
         transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Make it shorter")
         await asyncio.sleep(0)
-        self.assertEqual(speech._events.qsize(), 1)
-        self.assertEqual(await anext(speech.events()), Onset(key))
+        self.assertTrue(speech._events.empty())
         transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Make it shorter")
         self.assertEqual(await anext(speech.events()), Final(key, 0, "Make it shorter"))
+
+    async def test_revised_partial_cannot_cancel_an_uninterrupted_story(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        key = grant.identity.interaction_id
+        rid = UUID(int=6)
+        speech._next_segment = (rid, 0, ["the", "train", "rounded", "a", "bend"])
+        await room.enqueue(Speaker(key, 0, 0, 16000, bytes(640), rid))
+
+        def transcript(kind, text):
+            speech._scribe.output.put_nowait(SimpleNamespace(
+                type=kind, alternatives=[SimpleNamespace(text=text)]))
+
+        # A temporary interpretation may be revised, repeated or abandoned.
+        for guess in ("No", "No", "Actually", "Wait", "Stop", "Make it"):
+            transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, guess)
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "The train rounded a bend")
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "No one saw it coming")
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+        self.assertEqual(speech._playing, rid)
+        await room.enqueue(Speaker(key, 1, 320, 16000, bytes(640), rid))
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Stop.")
+        await asyncio.sleep(0)
+        self.assertEqual(speech._events.get_nowait(), Final(key, 0, "Stop."))
+        self.assertTrue(speech._events.empty())
 
     async def test_unrelated_words_cannot_interrupt_a_story_or_start_a_new_turn(self):
         grant, obs = self.issue()
@@ -216,7 +243,6 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Actually")
         transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Actually, a boat")
         await asyncio.sleep(0)
-        self.assertEqual(speech._events.get_nowait(), Onset(key))
         self.assertEqual(speech._events.get_nowait(), Final(key, 0, "Actually, a boat"))
 
     def test_echo_tolerance_preserves_corrections(self):
@@ -225,10 +251,10 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         spoken = words("Turn on the lights in the kitchen.")
         for echo in ("turn on the lights in the kit", "on the lights in kitchen",
                      "turn on the lights in uh the kitchen"):
-            self.assertTrue(repeats_reply(words(echo), spoken, partial=True))
+            self.assertTrue(repeats_reply(words(echo), spoken))
         for correction in ("Turn off the lights in the kitchen", "turn on the lights in the hall",
                            "turn on the lights in the kitchen stop", "stop", "no wait"):
-            self.assertFalse(repeats_reply(words(correction), spoken, partial=False))
+            self.assertFalse(repeats_reply(words(correction), spoken))
 
     async def test_room_mutation_and_disconnect_close_only_the_affected_stream(self):
         grant, obs = self.issue()
