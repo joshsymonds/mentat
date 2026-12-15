@@ -1,11 +1,16 @@
 """Private LF-delimited stream codec. No transport or admission discovery."""
 
-from dataclasses import dataclass
+import asyncio
 import json
 import math
+from dataclasses import dataclass
 
-from voice.house_contract import Admission, Cancel, Response, Teardown
-from voice.house_responses import Dispatch, Final
+if __package__:
+    from .house_contract import Admission, Cancel, Response, Teardown
+    from .house_responses import Dispatch, Final
+else:
+    from house_contract import Admission, Cancel, Response, Teardown
+    from house_responses import Dispatch, Final
 
 
 @dataclass(frozen=True)
@@ -100,14 +105,91 @@ class HouseChannel:
         return _line(dict(interactionId=str(self._trusted.expected.interaction_id), **fields))
 
     def decode(self, line: bytes, expected: Response) -> DaemonEvent:
-        if type(expected) is not Response:
-            raise ValueError("missing response")
-        self._check(expected)
+        return self._event(self._message(line), expected)
+
+    @staticmethod
+    def _message(line):
         if not line.endswith(b"\n") or line.count(b"\n") != 1 or b"\r" in line:
             raise ValueError("invalid framing")
         message = json.loads(line.decode(), object_pairs_hook=_unique)
         _fields(message, {"kind": str, "interactionId": str, "responseId": str, "event": dict}, {})
+        return message
+
+    def _event(self, message, expected):
+        if type(expected) is not Response:
+            raise ValueError("missing response")
+        self._check(expected)
         if (message["kind"] != "event" or message["interactionId"] != str(expected.interaction_id)
                 or message["responseId"] != str(expected.response_id)):
             raise ValueError("foreign daemon event")
         return DaemonEvent(expected, _wire(message["event"]))
+
+
+class PrivateDaemon:
+    """One connected stream. A single reader also detects idle disconnects."""
+
+    def __init__(self, admission: Admission, reader: asyncio.StreamReader,
+                 writer: asyncio.StreamWriter, disconnected):
+        self.codec = HouseChannel(admission)
+        self.writer = writer
+        self.active = None
+        self.consumed = {}
+        self.closing = False
+        self.reader = asyncio.create_task(self._read(reader, disconnected))
+
+    async def _read(self, reader, disconnected):
+        try:
+            while line := await reader.readline():
+                header = self.codec._message(line)
+                expected = self.consumed.get(header["responseId"])
+                if expected is None:
+                    raise ValueError("unknown response")
+                event = self.codec._event(header, expected)
+                if self.active == expected:
+                    terminal = header["event"]["kind"] in ("done", "error")
+                    self.events.put_nowait((event, terminal))
+                    if terminal:
+                        self.active = None
+        finally:
+            if not self.closing:
+                self.closing = True
+                disconnected()
+
+    async def _send(self, control):
+        self.writer.write(self.codec.encode(control))
+        await self.writer.drain()
+
+    async def stream(self, dispatch: Dispatch):
+        response = dispatch.response
+        key = str(response.response_id)
+        if self.closing or self.active or key in self.consumed:
+            raise ValueError("inactive or overlapping dispatch")
+        self.active = self.consumed[key] = response
+        events = self.events = asyncio.Queue(maxsize=512)
+        await self._send(dispatch)
+        while True:
+            event, terminal = await events.get()
+            yield event
+            if terminal:
+                return
+
+    async def cancel(self, event: Cancel):
+        if not self.closing and self.active == Response(event.interaction_id, event.response_id):
+            self.active = None
+            await self._send(event)
+
+    async def teardown(self, event: Teardown):
+        if not self.closing:
+            self.closing = True
+            await self._send(event)
+
+    async def close(self):
+        self.closing = True
+        self.reader.cancel()
+        self.writer.close()
+        try:
+            await self.writer.wait_closed()
+        finally:
+            await asyncio.gather(self.reader, return_exceptions=True)
+            if not self.reader.cancelled():
+                self.reader.result()

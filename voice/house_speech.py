@@ -10,10 +10,16 @@ from livekit import rtc
 from livekit.agents import APIConnectOptions, stt, vad
 from livekit.plugins import elevenlabs, silero
 
-from voice import profiles
-from voice.house_contract import Cancel, Mic, Response, Speaker
-from voice.house_ports import Onset, Segment
-from voice.house_responses import Final
+if __package__:
+    from . import profiles
+    from .house_contract import Cancel, Mic, Response, Speaker
+    from .house_ports import Onset, Segment
+    from .house_responses import Final
+else:
+    import profiles
+    from house_contract import Cancel, Mic, Response, Speaker
+    from house_ports import Onset, Segment
+    from house_responses import Final
 
 RATE = 16000
 FRAME_BYTES = 640  # 20 ms
@@ -54,6 +60,7 @@ class HouseSpeech:
         self._reference = b""
         self._sequence = self._samples = 0
         self._retired = set()
+        self._continuation = None
         self._active = self._generation = None
         self._closed = False
         self._error = None
@@ -176,14 +183,23 @@ class HouseSpeech:
             for i, start in enumerate(range(0, len(pcm), FRAME_BYTES))
         ))
 
-    async def synthesize(self, response: Response, text: str) -> AsyncIterator[Segment]:
+    async def synthesize(self, response: Response, text: str, *, continuing=False) -> AsyncIterator[Segment]:
         self._check(response)
         if type(response) is not Response or self._active or response.response_id in self._retired:
             raise ValueError("invalid or overlapping generation")
         if not text.strip():
             raise ValueError("missing synthesis text")
-        self._active = response
         sequence = offset = 0
+        if self._continuation:
+            previous, seq, samples = self._continuation
+            if previous == response and continuing:
+                sequence, offset = seq, samples
+            else:
+                self._retired.add(previous.response_id)
+                if previous == response:
+                    raise ValueError("replayed response")
+            self._continuation = None
+        self._active = response
         try:
             for piece in pieces(text):
                 if self._closed or response.response_id in self._retired:
@@ -203,11 +219,14 @@ class HouseSpeech:
                 sequence += len(segment.frames)
                 offset += sum(len(f.pcm_s16le) // 2 for f in segment.frames)
                 yield segment
+            if continuing and response.response_id not in self._retired:
+                self._continuation = response, sequence, offset
         except Exception:
             self._failed()
             raise
         finally:
-            self._retired.add(response.response_id)
+            if not self._continuation:
+                self._retired.add(response.response_id)
             if self._active == response:
                 self._active = None
 

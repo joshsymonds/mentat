@@ -4,11 +4,18 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-from voice.house_contract import Cancel, Mic, Progress, Speaker, Teardown
-from voice.house_ports import Observation
-from voice.house_responses import Final, Local
-from voice.house_rooms import Grant, HouseRooms
-from voice.house_speech import HouseSpeech
+if __package__:
+    from .house_contract import Cancel, Mic, Progress, Speaker, Teardown
+    from .house_ports import Observation
+    from .house_responses import Final, Local
+    from .house_rooms import Grant, HouseRooms
+    from .house_speech import HouseSpeech
+else:
+    from house_contract import Cancel, Mic, Progress, Speaker, Teardown
+    from house_ports import Observation
+    from house_responses import Final, Local
+    from house_rooms import Grant, HouseRooms
+    from house_speech import HouseSpeech
 
 _LOCAL = object()
 
@@ -152,6 +159,8 @@ class HouseRoom:
             self._send(event)
 
     async def discard(self, event: Cancel):
+        if self._closing:
+            return
         async with self._checked(event=event):
             self._discard(event)
 

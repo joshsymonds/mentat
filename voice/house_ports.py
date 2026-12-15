@@ -5,10 +5,16 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import UUID
 
-from voice.house_channel import DaemonEvent
-from voice.house_contract import Admission, Cancel, Event, Mic, Progress, Response, Speaker, Teardown
-from voice.house_responses import Dispatch, Final, Local, Session, transition
-from voice.house_rooms import Participant
+if __package__:
+    from .house_channel import DaemonEvent
+    from .house_contract import Admission, Cancel, Event, Mic, Progress, Response, Speaker, Teardown
+    from .house_responses import Dispatch, Final, Local, Session, transition
+    from .house_rooms import Participant
+else:
+    from house_channel import DaemonEvent
+    from house_contract import Admission, Cancel, Event, Mic, Progress, Response, Speaker, Teardown
+    from house_responses import Dispatch, Final, Local, Session, transition
+    from house_rooms import Participant
 
 
 @dataclass(frozen=True)
