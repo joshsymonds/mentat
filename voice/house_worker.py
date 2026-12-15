@@ -207,6 +207,8 @@ class TurnController:
                 reply.rendered = True
                 self._retire(reply)
                 return
+            if not text.strip():
+                continue
             async for segment in self.ports.synthesis.synthesize(reply.response, text):
                 if self.active is not reply:
                     return

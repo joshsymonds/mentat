@@ -76,6 +76,7 @@ class Sink:
 
 class Synth:
     def __init__(self):
+        self.pieces = ["First.", " Second.", " Third."]
         self.generated = []
         self.cancel = AsyncMock()
         self.close = AsyncMock()
@@ -84,8 +85,10 @@ class Synth:
 
     async def synthesize(self, response, text):
         self.generated.append(text)
-        idx = ["First.", " Second.", " Third."].index(text)
-        if idx == 2:
+        if not text.strip():
+            raise ValueError("blank synthesis input")
+        idx = self.pieces.index(text)
+        if text == " Third.":
             try:
                 await asyncio.Future()
             except asyncio.CancelledError:
@@ -327,6 +330,38 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(self.daemon.requests) == 2)
         self.assertIs(self.daemon.requests[1].admission, first.admission)
         self.assertEqual(self.request(), dict(request="allowed", previous=None))
+        self.cancelled()
+
+    async def test_multiline_reply_skips_blank_chunks_and_allows_followup(self):
+        self.synth.pieces = ["First.", "Second.", "  Last."]
+        self.daemon.text = "First.\nSecond."
+        await self.mic("initial.")
+        await until(lambda: self.daemon.requests)
+        first = self.daemon.requests[0]
+        reply = self.worker.active
+        events = self.daemon.events[0]
+        events.put_nowait(dict(kind="text_delta", text=" \t\n\n  Last."))
+        events.put_nowait(dict(kind="done", done={"is_error": False}))
+        await until(lambda: reply.rendered or self.worker.active is None)
+        self.assertEqual(self.synth.generated, self.synth.pieces)
+        rid = first.response.response_id
+        self.assertEqual(self.sink.frames, [
+            Speaker(self.key, n, n * 2, 24000, bytes([rid.int]) * 4, rid)
+            for n in range(6)
+        ])
+        await self.played(first.response, 11)
+        self.assertIs(self.worker.active, reply)
+        await self.played(first.response, 12)
+        await until(lambda: self.worker.active is None)
+
+        self.daemon.text = "First."
+        self.worker.allow_followup()
+        await self.mic("again.")
+        await until(lambda: len(self.sink.frames) == 8)
+        self.assertEqual(len(self.daemon.requests), 2)
+        self.assertIs(self.daemon.requests[1].admission, first.admission)
+        self.assertEqual(self.request(), dict(request="again", previous=None))
+        self.daemon.teardown.assert_not_called()
         self.cancelled()
 
     async def test_racing_start_cannot_emit_after_adapter_cancel(self):
