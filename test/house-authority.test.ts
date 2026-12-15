@@ -191,6 +191,29 @@ it('trial prompts and janitor inputs exclude personal and cancelled content', as
   expect(inputs[3]).not.toMatch(/trial-canary|cancelled-canary/);
 });
 
+it('warms only the admitted child without dispatching a turn or granting tools', async () => {
+  const { backend, inputs, children } = setup();
+  const tracker = new SessionTracker(() => 0);
+  const stream = new Duplex({ read() { /* no dispatch yet */ } });
+  const finished = serveHouseChannel(admission, backend, tracker, stream);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(children).toHaveLength(1);
+    expect(children[0]?.persistSession).toBe(false);
+    await check(children[0], ha, false);
+    expect(inputs).toEqual([]);
+    expect(tracker.expireIdle(0)).toEqual([]);
+    await drain(await dispatchHousehold(backend, request));
+    expect(children).toHaveLength(1);
+    expect(inputs).toHaveLength(1);
+  } finally {
+    stream.push(null);
+    await finished;
+  }
+  await drain(await dispatchHousehold(backend, request));
+  expect(children).toHaveLength(2);
+});
+
 it('private channel cancels only its response and never replays uncertain work', async () => {
   const started = barrier();
   const released = barrier();

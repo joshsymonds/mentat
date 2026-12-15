@@ -16,7 +16,7 @@ import { AtCapacityError, type Backend, type Effort, type Event, type Turn } fro
 import { renderPrompt } from './config.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
-import { houseDispatch, houseTurn, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
+import { houseDispatch, housePrestart, houseTurn, type HouseAdmission, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
@@ -828,6 +828,12 @@ export class ClaudeCode implements Backend {
     return this.runTurn(turn);
   }
 
+  /** Start only the child bound to this private channel. No queued prompt or turn authority. */
+  async [housePrestart](admission: HouseAdmission): Promise<void> {
+    const turn = houseTurn({ admission, text: 'validate' });
+    await this.sessionFor({ ...turn, text: '' });
+  }
+
   async [houseDispatch](request: HouseDispatch, signal?: AbortSignal): Promise<AsyncIterable<Event>> {
     return this.runTurn(houseTurn(request, signal));
   }
@@ -1505,6 +1511,7 @@ export class ClaudeCode implements Backend {
       recorder: prepared || trial ? NULL_RECORDER : makeRecorder(this.config.recordDir, sessionId, this.logger),
       options,
       completedTurns: 0,
+      ...(trial && { houseIdentity: JSON.stringify([turn.meta?.satellite, turn.meta?.device, turn.meta?.area]) }),
       householdTurns: [],
       dead: false,
       closed: false,

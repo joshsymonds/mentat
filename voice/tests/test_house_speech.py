@@ -189,6 +189,36 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Make it shorter")
         self.assertEqual(await anext(speech.events()), Final(key, 0, "Make it shorter"))
 
+    async def test_unrelated_words_cannot_interrupt_a_story_or_start_a_new_turn(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        key = grant.identity.interaction_id
+        rid = UUID(int=5)
+        speech._next_segment = (rid, 0, ["wait", "for", "the", "train"])
+        await room.enqueue(Speaker(key, 0, 0, 16000, bytes(640), rid))
+
+        def transcript(kind, text):
+            speech._scribe.output.put_nowait(SimpleNamespace(
+                type=kind, alternatives=[SimpleNamespace(text=text)]))
+
+        for fragment in ("Wait", "Wait for the train", "way over there", "the light", "mist"):
+            transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, fragment)
+            transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, fragment)
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+        # Even a long gap between sentences is part of the same playback.
+        speech._echo_until = 0
+        speech._vad.output.put_nowait(SimpleNamespace(type=vad.VADEventType.START_OF_SPEECH))
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "unrelated noise")
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Actually")
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Actually, a boat")
+        await asyncio.sleep(0)
+        self.assertEqual(speech._events.get_nowait(), Onset(key))
+        self.assertEqual(speech._events.get_nowait(), Final(key, 0, "Actually, a boat"))
+
     def test_echo_tolerance_preserves_corrections(self):
         from voice.house_speech import repeats_reply, words
 

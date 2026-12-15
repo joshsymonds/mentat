@@ -41,8 +41,6 @@ def repeats_reply(tokens, spoken, *, partial):
     """Match an excerpt of the recent reply, including incomplete Scribe words."""
     if not tokens or not spoken:
         return False
-    if len(tokens) == 1 and tokens[0] in INTERRUPT_WORDS:
-        return False
     n = len(tokens)
     if n > len(spoken) + 1:
         return False
@@ -113,6 +111,7 @@ class HouseSpeech:
         self._spoken = []
         self._next_segment = None
         self._echo_until = 0.0
+        self._playing = None
         self._announced = False
         self._sequence = self._samples = 0
         self._retired = set()
@@ -164,11 +163,12 @@ class HouseSpeech:
             async for event in stream:
                 if self._closed:
                     return
-                playing = time.monotonic() < self._echo_until
+                playing = self._playing is not None
+                recent = playing or time.monotonic() < self._echo_until
                 if stream is self._vad and event.type == vad.VADEventType.START_OF_SPEECH:
                     # Local VAD hears speaker bleed too. Keep feeding Scribe
                     # throughout playback and confirm interruptions on words.
-                    if not playing:
+                    if not recent:
                         self._events.put_nowait(Onset(self.id))
                 elif stream is self._scribe and event.type in (
                     stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT
@@ -176,15 +176,20 @@ class HouseSpeech:
                     text = event.alternatives[0].text
                     tokens = words(text)
                     partial = event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
-                    echo = playing and repeats_reply(tokens, self._spoken, partial=partial)
+                    echo = recent and repeats_reply(tokens, self._spoken, partial=partial)
+                    # An unrelated partial or final must never stop playback.
+                    # Keep the original final intact, including the correction.
+                    cue = bool(tokens and (tokens[0] in INTERRUPT_WORDS
+                                           or tokens[:2] == ["make", "it"]))
                     if partial:
-                        if (playing and not self._announced and tokens and not echo
-                                and (len(tokens) >= 2 or tokens[0] in INTERRUPT_WORDS)):
+                        if recent and not self._announced and cue and not echo:
                             self._announced = True
                             self._events.put_nowait(Onset(self.id))
                     else:
                         self._announced = False
-                        if tokens and not echo:
+                        if tokens and not echo and (not playing or cue):
+                            if cue:
+                                self._playing = None
                             self._events.put_nowait(Final(self.id, number, text))
                             number += 1
             raise ConnectionError("speech stream ended")
@@ -210,10 +215,15 @@ class HouseSpeech:
         now = time.monotonic()
         if now >= self._echo_until:
             self._spoken.clear()
+        self._playing = frame.response_id
         self._echo_until = now + ECHO_TAIL
         if self._next_segment and self._next_segment[:2] == (frame.response_id, frame.sequence):
             self._spoken = (self._spoken + self._next_segment[2])[-64:]
             self._next_segment = None
+
+    def playback_ended(self):
+        self._playing = None
+        self._announced = False
 
     def _echo(self, pcm):
         # Reject strongly correlated copies even across packet boundaries.
@@ -317,6 +327,8 @@ class HouseSpeech:
         if type(event) is not Cancel:
             raise ValueError("expected response cancellation")
         self._retired.add(event.response_id)
+        if self._playing == event.response_id:
+            self.playback_ended()
         if self._active and self._active.response_id == event.response_id:
             generation = self._generation
             self._active = self._generation = None

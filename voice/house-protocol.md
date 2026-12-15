@@ -229,6 +229,9 @@ with responseId and request (exact HouseDispatch admission projection and
 text), cancel with responseId, and teardown without responseId. IDs use
 canonical lowercase non-nil UUIDs. The server validates the projection and
 uses its own binding. Only server code can invoke dispatchHousehold.
+After admission the private channel starts its isolated child without
+a user message. Tool authority begins only on dispatch. Channel shutdown
+closes the child even if every request was handled locally.
 
 Return kind event with responseId and an event object from the existing
 daemon wire encoder. Feed DaemonEvent.wire to TurnStream for that response.
@@ -259,13 +262,15 @@ cancellation to the response owner. Only sink feedback supplies progress.
 Supply processed 16 kHz mono mic packets of 5–20 ms throughout playback.
 Highly correlated copies of recent speaker PCM become equal-duration silence
 before both Silero onset detection and continuous Scribe transcription.
-During playback and its two-second tail, VAD alone cannot cancel a reply.
-Scribe can confirm an interruption on a short correction such as “stop” or
-a two-word partial distinct from the recent reply. Partial text stays in the
-speech worker. The worker checks the last 64 output words for echoes,
-including an incomplete trailing word, one close spelling or a change
-to a filler or article. Single-word interruption cues still take priority.
-Other finals containing words keep their original text
+During playback, including gaps between segments, Scribe must recognize
+an interruption cue at the start of a partial or final before the worker
+interrupts. Supported cues include “stop”, “wait”, “actually” and “make it”.
+Other transcripts cannot start a turn while the reply plays. Once playback
+ends, ordinary follow-ups are allowed. VAD alone remains suppressed for
+two seconds after the last audio frame. Partial text stays in the worker.
+The echo filter compares the last 64 output words, including incomplete
+trailing words, close spellings, articles and fillers. A spoken cue can
+also be filtered as echo. Accepted finals keep their original text
 and receive consecutive sequence numbers. These checks cannot distinguish
 every echo or a nearby TV from a person.
 The household profile and shared instructions stay separate from phone state.

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Event } from './backend.ts';
 import type { ClaudeCode } from './claudecode.ts';
-import { houseTurn, type HouseAdmission, type HouseDispatch } from './house-session.ts';
+import { housePrestart, houseTurn, type HouseAdmission, type HouseDispatch } from './house-session.ts';
 import { dispatchHousehold, type SessionTracker } from './server.ts';
 import { errorLine, toWireLine } from './wire.ts';
 
@@ -64,6 +64,9 @@ export async function serveHouseChannel(
 ): Promise<void> {
   const codec = new HouseChannel(trusted);
   const sessionId = trusted.sessionId;
+  // A failed warmup may fall back to the normal first dispatch. closeSession
+  // waits for pending creation even if this stream ends before a request.
+  void backend[housePrestart](trusted).catch(() => undefined);
   const consumed = new Set<string>();
   const pending = new Set<Promise<void>>();
   let active: { id: string; controller: AbortController } | undefined;

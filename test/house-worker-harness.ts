@@ -97,7 +97,7 @@ const backend = new ObservedBackend({
             const denied = await options.canUseTool?.('mcp__mentat__send_sms', {}, { signal, toolUseID: 'deny' });
             clean &&= denied?.behavior === 'deny';
           }
-          if (!content.includes('"request": "correction') && !content.includes('"request": "followup')) {
+          if (!content.includes('"request": "Actually, correction') && !content.includes('"request": "followup')) {
             const id = 'call-' + String(index);
             actions.push(index);
             yield { type: 'assistant', message: { content: [{ type: 'tool_use', name: tool, id, input: {} }] } };
@@ -148,6 +148,6 @@ await Promise.all(runs);
 await backend.close();
 clean &&= !markers.some(m => logs.join('').includes(m));
 console.log(JSON.stringify({ clean, children, actions, interrupts, closed, turns: prompts.length,
-  corrections: prompts.filter(p => p.includes('"request": "correction') &&
+  corrections: prompts.filter(p => p.includes('"request": "Actually, correction') &&
     p.includes('"audible_prefix_estimate": "First."') && p.includes('result-orchidX') &&
     p.includes('"status": "completed"') && p.includes('"stream": "uncertain"')).length }));

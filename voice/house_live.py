@@ -67,6 +67,7 @@ class HouseholdWorker:
             if self._eligible(self.room.admission) is not True:
                 raise PermissionError("follow-up denied")
             self.controller.allow_followup()
+            self.room.speech.playback_ended()
 
     async def receive(self, observation: Observation, event: Mic | Progress | Cancel | Teardown):
         async with self._verified(observation):

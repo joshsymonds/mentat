@@ -168,7 +168,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         proc = await self.start(sat)
         await self.ask(sat, "local", Local.HANDLED)
         await self.ask(sat, "hold")
-        await self.ask(sat, "correction")
+        await self.ask(sat, "Actually, correction")
         await self.progress(sat, 640)
         sat.eligible = True
         await sat.worker.allow_followup(sat.obs)
@@ -186,7 +186,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         proc = await self.start(sat)
         await self.ask(sat, "hold")
         await self.progress(sat, 370)
-        await self.ask(sat, "correction")
+        await self.ask(sat, "Actually, correction")
         await self.progress(sat, 640)
         await sat.worker.close()
         report = await self.finish(proc)

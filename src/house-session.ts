@@ -26,6 +26,7 @@ export interface HouseDispatch {
 
 // Only server code calls this capability. It is absent from Backend and JSON.
 export const houseDispatch = Symbol('houseDispatch');
+export const housePrestart = Symbol('housePrestart');
 
 const attribute = z.string().min(1).refine(value =>
   value.trim() === value && !/[\p{C}\p{Z}]/u.test(value.replaceAll(' ', '')),
