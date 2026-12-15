@@ -4,10 +4,10 @@ cd "$(dirname "$0")/.."
 [[ $# == 1 ]] || { echo "expected one check mode" >&2; exit 2; }
 python=python3
 case "$1" in
-  R1|R2|style|rooms|responses)
+  R1|R2|style|rooms|responses|speech|interruption|worker-integration|R3|R4)
     python="$(nix build --offline .#voice-env --no-link --print-out-paths)/bin/python3" ;;
 esac
-"$python" - "$1" <<'PY'
+HOUSE_CHECK_PYTHON="$python" "$python" - "$1" <<'PY'
 import json
 from pathlib import Path
 import subprocess
@@ -30,7 +30,49 @@ modes["R1"] = (["house-style", "haprompt", "mcp", "policy"],
 modes["R2"] = (["house-contract", "house-session", "server", "prepare",
                 "voicetoken", "policy", "claudecode", "config", "wire"],
                ["house_contract", "house_rooms", "house_responses"])
+modes["worker-contract"] = (["house-channel-contract"], ["house_ports"])
+modes["authority"] = (["house-authority", "house-session", "prepare", "policy", "claudecode",
+                       "config", "server", "wire", "mcp"], [])
+modes["speech"] = ([], ["house_speech", "house_rooms", "house_profiles"])
+modes["worker-integration"] = ([], ["house_integration", "agent_source", "voice_env_source",
+                                    "eval_dev_stack"])
+modes["interruption"] = modes["R4"] = ([], ["house_interruption", "house_responses", "captions"])
+groups = ["worker-contract", "authority", "speech", "worker-integration"]
+modes["R3"] = tuple([suite for group in groups for suite in modes[group][i]] for i in range(2))
 required = {
+    "house-channel-contract": ["house channel matches the worker projection and response identity",
+                               "house channel rejects malformed and foreign control messages"],
+    "house_ports": ["test_worker_ports_preserve_response_and_unknown_progress",
+                    "test_private_channel_has_no_implicit_admission"],
+    "house-authority": [
+        "both permission paths enforce active household authority",
+        "prepared resumed idle and draining children deny tools without authority",
+        "trial prompts and janitor inputs exclude personal and cancelled content",
+        "private channel cancels only its response and never replays uncertain work",
+        "trial logs recordings and restart state exclude canaries"],
+    "house_speech": [
+        "test_verified_membership_precedes_provider_audio",
+        "test_house_stt_and_tts_exclude_phone_context",
+        "test_overlap_keeps_first_samples_and_rejects_echo",
+        "test_room_mutation_and_disconnect_close_only_the_affected_stream",
+        "test_synthesis_reports_segment_bounds_and_cancels"],
+    "house_interruption": [
+        "test_early_correction_keeps_first_words_and_cancels_only_its_response",
+        "test_late_correction_uses_only_confirmed_complete_segments",
+        "test_missing_progress_marks_uncertainty_without_inventing_hearing",
+        "test_two_quick_corrections_fence_late_audio_and_dispatch_once_each",
+        "test_echo_and_concurrent_phone_captions_never_authorize_interruption",
+        "test_cancellation_before_and_after_tools_preserves_results_without_retry",
+        "test_ha_local_or_uncertain_finals_never_reach_the_daemon"],
+    "house_integration": [
+        "test_phone_and_two_satellites_keep_requests_results_and_cancellation_isolated",
+        "test_correction_and_allowed_followup_reuse_only_the_verified_session",
+        "test_real_channel_preserves_interrupted_prompt_and_never_replays_actions",
+        "test_restart_and_teardown_leave_no_cross_session_canaries",
+        "test_worker_is_packaged_but_live_admission_is_disabled"],
+    "house_rooms": ["test_unknown_and_house_rooms_never_enter_phone_audio"],
+    "house_profiles": ["test_effective_phone_and_house_english_settings"],
+    "eval_dev_stack": ["test_staged_remote_runner_imports_from_the_uploaded_voice_files"],
     "house-contract": ["reserved house session contract",
                        "adapter and worker admission projection agree"],
     "house_contract": ["test_adapter_worker_contract_examples",
@@ -63,6 +105,13 @@ mode = sys.argv[1]
 if mode not in modes:
     raise SystemExit(f"unknown mode {mode}")
 ts, py = modes[mode]
+if "house_integration" in py:
+    required["voice_env_source"].append("test_household_worker_modules_are_in_both_worker_sources")
+if "house-authority" in ts:
+    required["claudecode"].extend([
+        "prestarts the voice session without a user turn and reuses it on delegation",
+        "forks a completed conversation privately without changing its resume UUID or user stream"])
+    required["config"].append("refuses a non-loopback listen address without the override")
 files = {Path(f"test/{name}.test.ts"): name for name in ts}
 modules = {Path(f"voice/tests/test_{name}.py"): name for name in py}
 for path in [*files, *modules]:

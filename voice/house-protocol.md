@@ -174,3 +174,44 @@ Pure rendering substitutes the supplied style once and must reject empty style,
 missing or repeated markers and unresolved markers. Phone and household profiles
 pair their respective surfaces with speech settings. They convey no approval.
 Loading and rendering currently fail closed. Active templates remain unchanged.
+
+## Disabled worker ports
+
+Allocate one Conversation per trusted Admission. Inject a monotonic clock in
+seconds and a fresh non-nil UUID source, plus asynchronous sleep in Ports.
+Use deterministic fakes and awaitable barriers for offline tests. The only
+factory stub, open_worker, refuses activation. No room, socket, provider or
+HTTP route is connected.
+
+Serialize membership changes and input with an Observation of the actual
+room, peers and sender SID. Check Membership before opening resources and
+before accepting each item. Close on mismatch or disconnect. Feed Mic while
+output is pending. Speech emits genuine Onset independently of numbered
+Final values. Give each final to Session.receive and HA first. Only its
+matching Local.UNHANDLED can produce a Dispatch through Conversation.route.
+
+Stream daemon events for that response. Synthesis yields exact text segments
+with contiguous Speaker frames. Sink.enqueue only queues audio. Apply delayed
+Progress via Conversation.apply. None means unknown even when a lower bound
+survives. On onset fence the response, cancel its daemon and synthesis work
+and discard queued samples by Cancel. Session.complete retains observed
+results independently of speech. Never retry an uncertain dispatch. Use
+Session.teardown even when idle and close all resources on exit.
+
+## Private stream framing
+
+Both HouseChannel constructors require independent trusted admission for one
+interaction. Use compact UTF-8 JSON objects with unique keys and one LF per
+frame. All frames carry interactionId and kind. Worker controls are dispatch
+with responseId and request (exact HouseDispatch admission projection and
+text), cancel with responseId, and teardown without responseId. IDs use
+canonical lowercase non-nil UUIDs. The server validates the projection and
+uses its own binding. Only server code can invoke dispatchHousehold.
+
+Return kind event with responseId and an event object from the existing
+daemon wire encoder. Feed DaemonEvent.wire to TurnStream for that response.
+The outer IDs correlate replies. A nested done.session_id is SDK data and
+never selects a conversation. The stream owner must consume each dispatch
+once, check active response IDs before cancellation or delivery, and close
+on malformed frames, foreign identity, teardown or EOF. Codecs perform no
+I/O and grant no authority.
