@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from collections.abc import AsyncIterator, Callable
+from difflib import SequenceMatcher
 from uuid import UUID
 
 import aiohttp
@@ -29,16 +30,52 @@ NO_RETRY = APIConnectOptions(max_retry=0)
 # Allow for playout buffering and the recognizer's one-second commit delay.
 ECHO_TAIL = 2.0
 INTERRUPT_WORDS = {"stop", "no", "wait", "pause", "cancel", "actually", "enough"}
+ECHO_FILLERS = {"a", "an", "the", "um", "uh"}
 
 
 def words(text):
     return re.findall(r"\w+", text.casefold())
 
 
-def repeats_reply(tokens, spoken):
-    # Compare whole words, ignoring punctuation and sentence boundaries.
-    return bool(tokens and tokens[0] not in INTERRUPT_WORDS
-                and (" " + " ".join(tokens) + " ") in (" " + " ".join(spoken) + " "))
+def repeats_reply(tokens, spoken, *, partial):
+    """Match an excerpt of the recent reply, including incomplete Scribe words."""
+    if not tokens or not spoken:
+        return False
+    if len(tokens) == 1 and tokens[0] in INTERRUPT_WORDS:
+        return False
+    n = len(tokens)
+    if n > len(spoken) + 1:
+        return False
+    # An interim can end in the middle of a word. A single misspelling
+    # also needs corroboration from another word in the same excerpt.
+    for start in range(len(spoken) - n + 1):
+        differences = []
+        for i, word in enumerate(tokens):
+            source = spoken[start+i]
+            if word == source or (partial and i == n-1 and source.startswith(word)):
+                continue
+            differences.append((word, source))
+            if len(differences) > 1:
+                break
+        if not differences:
+            return True
+        if len(differences) == 1 and n >= 2:
+            word, source = differences[0]
+            if word in INTERRUPT_WORDS:
+                continue
+            if (n >= 4 and word in ECHO_FILLERS and source in ECHO_FILLERS
+                    or SequenceMatcher(None, word, source).ratio() >= .75):
+                return True
+    # Recognizers also drop or insert a short word in a longer phrase.
+    if n >= 5 and not any(word in INTERRUPT_WORDS for word in tokens):
+        for length in (n-1, n+1):
+            for start in range(len(spoken) - length + 1):
+                excerpt = spoken[start:start+length]
+                short, long = (excerpt, tokens) if length < n else (tokens, excerpt)
+                pos = next((i for i, word in enumerate(short) if word != long[i]), len(short))
+                if long[pos] in ECHO_FILLERS and short[pos:] == long[pos+1:]:
+                    return True
+    return False
 
 
 async def bounded_close(*operations):
@@ -138,15 +175,16 @@ class HouseSpeech:
                 ):
                     text = event.alternatives[0].text
                     tokens = words(text)
-                    echo = playing and repeats_reply(tokens, self._spoken)
-                    if event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT:
+                    partial = event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+                    echo = playing and repeats_reply(tokens, self._spoken, partial=partial)
+                    if partial:
                         if (playing and not self._announced and tokens and not echo
                                 and (len(tokens) >= 2 or tokens[0] in INTERRUPT_WORDS)):
                             self._announced = True
                             self._events.put_nowait(Onset(self.id))
                     else:
                         self._announced = False
-                        if text.strip() and not echo:
+                        if tokens and not echo:
                             self._events.put_nowait(Final(self.id, number, text))
                             number += 1
             raise ConnectionError("speech stream ended")

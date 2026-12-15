@@ -262,8 +262,10 @@ before both Silero onset detection and continuous Scribe transcription.
 During playback and its two-second tail, VAD alone cannot cancel a reply.
 Scribe can confirm an interruption on a short correction such as “stop” or
 a two-word partial distinct from the recent reply. Partial text stays in the
-speech worker. An exact repeat of the speaker's words is ignored, except for
-explicit interruption cues. Other nonempty finals keep their original text
+speech worker. The worker checks the last 64 output words for echoes,
+including an incomplete trailing word, one close spelling or a change
+to a filler or article. Single-word interruption cues still take priority.
+Other finals containing words keep their original text
 and receive consecutive sequence numbers. These checks cannot distinguish
 every echo or a nearby TV from a person.
 The household profile and shared instructions stay separate from phone state.
@@ -271,8 +273,10 @@ The household profile and shared instructions stay separate from phone state.
 Submit the response text once to synthesis. Each request covers at most
 100 characters and yields one complete segment with at most 20 seconds of
 16 kHz PCM in frames of at most 20 ms. Segment bounds come from actual
-sample counts. Cancellation fences subsequent segments and stops an active
-request. The pinned dialogue model runs at native speed.
+sample counts. After the first frame of a daemon reply segment is enqueued,
+the worker can prepare one subsequent segment while the current one plays.
+Only enqueued segments enter the echo reference. Cancellation discards
+prepared audio and stops an active request. The pinned dialogue model runs at native speed.
 
 ## Interrupted household replies
 

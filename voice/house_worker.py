@@ -198,14 +198,13 @@ class TurnController:
         if self.active is reply:
             self._interrupt()
 
-    async def _play(self, reply):
+    async def _generate(self, reply, ready):
         while self.active is reply:
             text = await reply.audio.get()
             if self.active is not reply:
                 return
             if text is None:
-                reply.rendered = True
-                self._retire(reply)
+                ready.put_nowait(None)
                 return
             if not text.strip():
                 continue
@@ -214,17 +213,36 @@ class TurnController:
                     return
                 if not segment.frames:
                     raise ValueError("empty segment")
-                for frame in segment.frames:
-                    if type(frame) is not Speaker:
-                        raise ValueError("expected speaker frame")
-                    self.conversation.apply(reply.response, frame)
-                    await self.ports.sink.enqueue(frame)
-                    if self.active is not reply:
-                        # An enqueue that raced discard may have committed late.
-                        await self.ports.sink.discard(Cancel(self.key, reply.response.response_id))
-                        return
-                end = frame.sample_offset + len(frame.pcm_s16le) // 2
-                reply.boundaries.append((end, segment.text))
+                started = asyncio.Event()
+                ready.put_nowait((segment, started))
+                # The first enqueue registers the echo reference. Only then
+                # synthesize one more segment, keeping provider calls serial.
+                await started.wait()
+
+    async def _play(self, reply):
+        ready = asyncio.Queue(maxsize=1)
+        reply.tasks.append(self._spawn(self._generate(reply, ready)))
+        while self.active is reply:
+            item = await ready.get()
+            if self.active is not reply:
+                return
+            if item is None:
+                reply.rendered = True
+                self._retire(reply)
+                return
+            segment, started = item
+            for frame in segment.frames:
+                if type(frame) is not Speaker:
+                    raise ValueError("expected speaker frame")
+                self.conversation.apply(reply.response, frame)
+                await self.ports.sink.enqueue(frame)
+                if self.active is not reply:
+                    # An enqueue that raced discard may have committed late.
+                    await self.ports.sink.discard(Cancel(self.key, reply.response.response_id))
+                    return
+                started.set()
+            end = frame.sample_offset + len(frame.pcm_s16le) // 2
+            reply.boundaries.append((end, segment.text))
 
     def _retire(self, reply):
         if reply.rendered and (not reply.boundaries or

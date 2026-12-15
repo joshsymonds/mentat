@@ -332,6 +332,28 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request(), dict(request="allowed", previous=None))
         self.cancelled()
 
+    async def test_prepare_only_one_segment_ahead_and_discard_it_on_interruption(self):
+        writing = asyncio.Event()
+        original = self.sink.enqueue
+
+        async def blocked(frame):
+            if frame.sequence == 1:
+                writing.set()
+                await asyncio.Future()
+            await original(frame)
+
+        self.sink.enqueue = blocked
+        await self.mic("initial.")
+        await until(writing.is_set)
+        await until(lambda: len(self.synth.generated) >= 2)
+        self.assertEqual(self.synth.generated, ["First.", " Second."])
+        self.assertEqual(len(self.sink.frames), 1)
+        await self.mic("instead")
+        await until(lambda: self.sink.discards)
+        self.cancelled(self.daemon.requests[0].response)
+        self.assertFalse(self.sink.buffer)
+        self.assertEqual(len(self.sink.frames), 1)
+
     async def test_multiline_reply_skips_blank_chunks_and_allows_followup(self):
         self.synth.pieces = ["First.", "Second.", "  Last."]
         self.daemon.text = "First.\nSecond."

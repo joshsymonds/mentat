@@ -172,6 +172,11 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         speech._vad.output.put_nowait(SimpleNamespace(type=vad.VADEventType.START_OF_SPEECH))
         await asyncio.sleep(0)
         self.assertTrue(speech._events.empty())
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Once up")
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Once apon a")
+        transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Once upon a time in a cast")
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Once upon the time in a castle.")
+        transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "...")
         transcript(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Once upon")
         transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Once upon a time!")
         await asyncio.sleep(0)
@@ -183,6 +188,17 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await anext(speech.events()), Onset(key))
         transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Make it shorter")
         self.assertEqual(await anext(speech.events()), Final(key, 0, "Make it shorter"))
+
+    def test_echo_tolerance_preserves_corrections(self):
+        from voice.house_speech import repeats_reply, words
+
+        spoken = words("Turn on the lights in the kitchen.")
+        for echo in ("turn on the lights in the kit", "on the lights in kitchen",
+                     "turn on the lights in uh the kitchen"):
+            self.assertTrue(repeats_reply(words(echo), spoken, partial=True))
+        for correction in ("Turn off the lights in the kitchen", "turn on the lights in the hall",
+                           "turn on the lights in the kitchen stop", "stop", "no wait"):
+            self.assertFalse(repeats_reply(words(correction), spoken, partial=False))
 
     async def test_room_mutation_and_disconnect_close_only_the_affected_stream(self):
         grant, obs = self.issue()
