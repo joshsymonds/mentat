@@ -1,0 +1,225 @@
+import asyncio
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID
+
+from livekit import rtc
+from livekit.agents import stt, vad
+from livekit.plugins import elevenlabs, silero
+
+from voice import profiles
+from voice.house_contract import Approval, Admission, Cancel, Mic, Progress, Response, Speaker, Teardown
+from voice.house_ports import Observation, Onset
+from voice.house_responses import Final, Local
+from voice.house_room import HouseRoom
+from voice.house_rooms import ApprovedStart, HouseRooms, Participant
+
+
+class Stream:
+    def __init__(self):
+        self._input_ch = asyncio.Queue()
+        self.output = asyncio.Queue()
+        self.closed = False
+        self.reading = asyncio.Event()
+
+    def push_frame(self, audio):
+        self._input_ch.put_nowait(bytes(audio.data))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        self.reading.set()
+        item = await self.output.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+    async def aclose(self):
+        self.closed = True
+
+
+class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = 100
+        self.registry = HouseRooms("trusted", b"k" * 32, lambda: self.now)
+        self.sent = []
+        self.requested = asyncio.Event()
+        self.interrupted = []
+        self.scribe = self.enterContext(patch.object(elevenlabs.STT, "stream", side_effect=lambda **kw: Stream()))
+        self.vad = self.enterContext(patch.object(silero.VAD, "load"))
+        self.vad.return_value.stream.side_effect = Stream
+
+    def send(self, event):
+        self.sent.append(event)
+        if isinstance(event, Final):
+            self.requested.set()
+
+    def issue(self):
+        grant = self.registry.issue(ApprovedStart.WAKE, "sat", "device", "Kitchen")
+        i = grant.identity
+        attrs = Admission(i, i.room, i.participant, Approval.HOUSEHOLD).projection()
+        return grant, Observation(i.room, (Participant(i.participant, "sid", attrs),), "sid")
+
+    async def open(self, grant, obs, key="explicit"):
+        room = await HouseRoom.open(self.registry, grant, obs, api_key=key,
+                                    send=self.send, interrupted=self.interrupted.append)
+        self.addAsyncCleanup(room.close)
+        return room
+
+    async def test_verified_membership_precedes_provider_audio(self):
+        grant, obs = self.issue()
+        self.now += 60
+        with self.assertRaises(ValueError):
+            await self.open(grant, obs)
+        grant, obs = self.issue()
+        with self.assertRaises(ValueError):
+            await self.open(grant, replace(obs, sender_sid="other"))
+        with self.assertRaises(ValueError):
+            await self.open(grant, obs)
+        grant, obs = self.issue()
+        with self.assertRaises(ValueError):
+            await self.open(grant, replace(obs, room="unknown"))
+        self.vad.assert_not_called()
+        self.scribe.assert_not_called()
+        room = await self.open(grant, obs)
+        with self.assertRaises(ValueError):
+            await self.open(grant, obs)
+        mic = Mic(grant.identity.interaction_id, 0, 0, 16000, bytes(640))
+        with self.assertRaises(ValueError):
+            await room.receive(replace(obs, sender_sid="foreign"), mic)
+        self.assertTrue(room.speech._scribe._input_ch.empty())
+        self.assertTrue(room.speech._scribe.closed)
+
+    async def test_house_stt_and_tts_exclude_phone_context(self):
+        with self.assertRaises(ValueError):
+            await self.open(*self.issue(), key="")
+        speech = (await self.open(*self.issue())).speech
+        self.assertEqual(speech.profile, profiles.household())
+        self.assertEqual(speech.instructions, profiles.household_instructions())
+        settings = speech.profile.speech
+        recognition = speech._resources[0]._opts
+        synthesis = speech._tts._opts
+        self.assertEqual((recognition.model_id, recognition.language_code, recognition.api_key),
+                         (settings.stt_model, settings.language, "explicit"))
+        self.assertFalse(recognition.keyterms or recognition.previous_text or recognition.enable_logging)
+        self.assertEqual((synthesis.model, synthesis.voice_id,
+                          synthesis.language, synthesis.api_key),
+                         (settings.tts_model, settings.voice_id, settings.language, "explicit"))
+        self.assertFalse(synthesis.pronunciation_dictionary_locators or synthesis.enable_logging)
+
+    async def test_overlap_keeps_first_samples_and_rejects_echo(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        key, rid = grant.identity.interaction_id, UUID(int=2)
+        echo = bytes(range(160)) * 4
+        speaker = Speaker(key, 0, 0, 16000, echo, rid)
+        await room.enqueue(speaker)
+        self.assertEqual(self.sent, [speaker])
+        speech = room.speech
+        first, second = b"\x20\x10" * 320, b"\x00\x05" * 320
+        for i, pcm in enumerate((echo, first, second)):
+            await room.receive(obs, Mic(key, i, i * 320, 16000, pcm))
+        for stream in (speech._vad, speech._scribe):
+            self.assertEqual([stream._input_ch.get_nowait() for _ in range(3)], [bytes(640), first, second])
+        events = speech.events()
+        speech._vad.output.put_nowait(SimpleNamespace(type=vad.VADEventType.START_OF_SPEECH))
+        self.assertEqual(await anext(events), Onset(key))
+        for text in ("No, wait", "the kitchen"):
+            speech._scribe.output.put_nowait(SimpleNamespace(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[SimpleNamespace(text=text)]))
+        final = await anext(events)
+        self.assertEqual(final, Final(key, 0, "No, wait"))
+        self.assertEqual(await anext(events), Final(key, 1, "the kitchen"))
+        progress = Progress(key, rid, 157)
+        await room.receive(obs, progress)
+        self.assertEqual(await anext(room.progress()), progress)
+        decision = asyncio.create_task(room.decide(final))
+        cancel = Cancel(key, rid)
+        await room.receive(obs, cancel)
+        self.assertEqual(self.interrupted, [cancel])
+        self.assertIn(cancel, self.sent)
+        await self.requested.wait()
+        self.assertEqual(self.sent[-1], final)
+        await room.decision(obs, final, Local.HANDLED)
+        self.assertIs(await decision, Local.HANDLED)
+        with self.assertRaises(ValueError):
+            await room.decision(obs, final, Local.UNHANDLED)
+
+    async def test_room_mutation_and_disconnect_close_only_the_affected_stream(self):
+        grant, obs = self.issue()
+        first = await self.open(grant, obs)
+        other, observed = self.issue()
+        second = await self.open(other, observed)
+        obs.peers[0].attributes["area"] = "other"
+        with self.assertRaises(ValueError):
+            await first.observe(obs)
+        self.assertTrue(first.speech._vad.closed)
+        self.assertEqual(self.sent, [Teardown(grant.identity.interaction_id)])
+        key = other.identity.interaction_id
+        await second.receive(observed, Mic(key, 0, 0, 16000, bytes(640)))
+        self.assertFalse(second.speech._scribe.closed)
+        await second.close()
+        self.assertTrue(second.speech._scribe.closed)
+        self.assertEqual(self.sent[-1], Teardown(key))
+        with self.assertRaises(ValueError):
+            await second.receive(observed, Mic(key, 1, 320, 16000, bytes(640)))
+
+    async def test_synthesis_reports_segment_bounds_and_cancels(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        response = Response(grant.identity.interaction_id, UUID(int=3))
+        streams = [Stream(), Stream(), Stream()]
+        for stream, length in zip(streams, [330, 7]):
+            stream.output.put_nowait(SimpleNamespace(frame=rtc.AudioFrame(bytes(length * 2), 16000, 1, length)))
+            stream.output.put_nowait(None)
+        text = "hello " * 20
+        with patch.object(elevenlabs.TTS, "synthesize", side_effect=streams) as synth:
+            parts = [s async for s in speech.synthesize(response, text)]
+            self.assertEqual([s.text for s in parts], [c.args[0] for c in synth.call_args_list])
+            self.assertEqual("".join(s.text for s in parts), text)
+            self.assertEqual([[(f.sequence, f.sample_offset, len(f.pcm_s16le)) for f in s.frames]
+                              for s in parts], [[(0, 0, 640), (1, 320, 20)], [(2, 330, 14)]])
+            with self.assertRaises(ValueError):
+                await anext(speech.synthesize(response, "replay"))
+            next_response = replace(response, response_id=UUID(int=4))
+            pending = asyncio.create_task(anext(speech.synthesize(next_response, "stop"), None))
+            await streams[2].reading.wait()
+            await speech.cancel(Cancel(response.interaction_id, next_response.response_id))
+            self.assertIsNone(await pending)
+            self.assertTrue(all(s.closed for s in streams))
+
+    async def test_provider_eof_closes_room_and_resolves_pending_ha(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        key = grant.identity.interaction_id
+        pending = asyncio.create_task(room.decide(Final(key, 0, "lights")))
+        await self.requested.wait()
+        room.speech._scribe.output.put_nowait(None)
+        with self.assertRaises(ConnectionError):
+            await anext(room.speech.events())
+        self.assertIs(await pending, Local.UNCERTAIN)
+        await room.close()
+        self.assertEqual(self.sent[-1], Teardown(key))
+        self.assertTrue(room.speech._http.closed)
+
+    async def test_backlog_and_unsolicited_events_fail_closed(self):
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        key = grant.identity.interaction_id
+        for n in range(100):
+            await room.receive(obs, Mic(key, n, 320 * n, 16000, bytes(640)))
+        with self.assertRaises(BufferError):
+            await room.receive(obs, Mic(key, 100, 32000, 16000, bytes(640)))
+        self.assertTrue(room.speech._scribe.closed)
+        for event_type in (Cancel, Progress):
+            grant, obs = self.issue()
+            room = await self.open(grant, obs)
+            args = (0,) if event_type is Progress else ()
+            with self.assertRaises(ValueError):
+                await room.receive(obs, event_type(grant.identity.interaction_id, UUID(int=8), *args))
+            self.assertTrue(room.speech._vad.closed)
+        self.assertFalse(self.interrupted)
