@@ -99,10 +99,19 @@ trap 'exit 143' TERM
 ssh ultraviolet sudo systemctl stop mentat-voice
 ```
 
+The disabled `house_live.open_household_worker` entrypoint requires a trusted
+issuer and grant, independent room observations, speech credentials, HA and
+sink callbacks, a follow-up eligibility check, a monotonic clock and a private
+stream connector. See [household audio v1](house-protocol.md) for ownership.
+Run `bash scripts/house-voice-check worker-integration`, then repeat with
+`R3` and `R4` for offline proof. Staging does not enable household admission.
+
 ### 1. Stage the branch files on ultraviolet
 
 The deployed worker needs `agent.py`, `persona.md`, `request.py`, `stream.py`,
-`house_rooms.py`, `house_contract.py`, `preconnect.py`, `voices.py`,
+`house_rooms.py`, `house_contract.py`, `house_live.py`, `house_channel.py`,
+`house_ports.py`, `house_responses.py`, `house_room.py`, `house_speech.py`,
+`house_worker.py`, `preconnect.py`, `voices.py`,
 `profiles.py`, `spoken-style.txt`, and `assets/earcon.wav`. Copy them to a private scratch directory with a
 writable home for plugin caches. Use `mktemp -d` rather than a predictable
 path.
@@ -110,7 +119,7 @@ path.
 ```sh
 DEV_DIR=$(ssh ultraviolet 'mktemp -d /tmp/mentat-voice-dev.XXXXXX')
 ssh ultraviolet "mkdir -p $DEV_DIR/assets $DEV_DIR/home/cache"
-scp voice/agent.py voice/persona.md voice/request.py voice/stream.py voice/house_rooms.py voice/house_contract.py voice/preconnect.py voice/voices.py voice/profiles.py voice/spoken-style.txt voice/caller.py ultraviolet:$DEV_DIR/
+scp voice/agent.py voice/persona.md voice/request.py voice/stream.py voice/house_{rooms,contract,live,channel,ports,responses,room,speech,worker}.py voice/preconnect.py voice/voices.py voice/profiles.py voice/spoken-style.txt voice/caller.py ultraviolet:$DEV_DIR/
 scp voice/assets/earcon.wav ultraviolet:$DEV_DIR/assets/
 ```
 

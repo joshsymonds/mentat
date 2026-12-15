@@ -4,11 +4,18 @@ import asyncio
 import json
 from dataclasses import dataclass, field, replace
 
-from voice.house_contract import Cancel, Mic, Progress, Response, Speaker, Teardown
-from voice.house_ports import Conversation, Onset, Ports
-from voice.house_responses import Dispatch, Final, Local
-from voice.profiles import household_instructions
-from voice.stream import CommentaryChunker, ToolResult, ToolStart, TurnDone, TurnFailure, TurnStream
+if __package__:
+    from .house_contract import Cancel, Mic, Progress, Response, Speaker, Teardown
+    from .house_ports import Conversation, Onset, Ports
+    from .house_responses import Dispatch, Final, Local
+    from .profiles import household_instructions
+    from .stream import CommentaryChunker, ToolResult, ToolStart, TurnDone, TurnFailure, TurnStream
+else:
+    from house_contract import Cancel, Mic, Progress, Response, Speaker, Teardown
+    from house_ports import Conversation, Onset, Ports
+    from house_responses import Dispatch, Final, Local
+    from profiles import household_instructions
+    from stream import CommentaryChunker, ToolResult, ToolStart, TurnDone, TurnFailure, TurnStream
 
 
 @dataclass
@@ -66,7 +73,7 @@ class TurnController:
             group.remove(task)
             if not task.cancelled() and (error := task.exception()) is not None:
                 self._errors.append(error)
-                self._stop()
+                self.stop()
 
         task.add_done_callback(finished)
         return task
@@ -131,7 +138,7 @@ class TurnController:
                 self._spawn(self._decide(event))
             else:
                 raise ValueError("unexpected speech")
-        self._stop()
+        self.stop()
 
     async def _decide(self, final: Final):
         try:
@@ -223,6 +230,11 @@ class TurnController:
             self.active = None
             self._awaiting_followup = True
 
+    def interrupt(self, event: Cancel):
+        if (self.active and event.interaction_id == self.key
+                and self.active.response.response_id == event.response_id):
+            self._interrupt()
+
     def _interrupt(self):
         reply = self.active
         if not reply:
@@ -253,7 +265,7 @@ class TurnController:
         for stop in (self.ports.daemon.cancel, self.ports.synthesis.cancel, self.ports.sink.discard):
             self._spawn(stop(cancel), cleanup=True)
 
-    def _stop(self):
+    def stop(self):
         if self._closing:
             return
         self.pending = None
@@ -278,7 +290,7 @@ class TurnController:
         self._errors.extend(error for error in results if isinstance(error, BaseException))
 
     async def close(self):
-        self._stop()
+        self.stop()
         await asyncio.shield(self._closing)
         if self._errors:
             raise BaseExceptionGroup("household controller failed", self._errors)

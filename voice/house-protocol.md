@@ -3,7 +3,7 @@
 Household issuance and validation are local library calls only. Worker
 duplex and internal conversation dispatch remain disabled. There is no household HTTP endpoint or running transport here.
 The Android issuer and public conversation and prepare routes are unchanged.
-The reserved-session predicate describes a future guard and grants no access.
+The reserved-session predicate guards public requests and grants no access.
 Existing tailnet trust assumptions still apply.
 
 ## Identity and authority
@@ -179,9 +179,31 @@ Loading and rendering currently fail closed. Active templates remain unchanged.
 
 Allocate one Conversation per trusted Admission. Inject a monotonic clock in
 seconds and a fresh non-nil UUID source, plus asynchronous sleep in Ports.
-Use deterministic fakes and awaitable barriers for offline tests. The only
-factory stub, open_worker, refuses activation. No room, socket, provider or
-HTTP route is connected.
+Use deterministic fakes and awaitable barriers for offline tests. The credential-free
+open_worker stub refuses activation. No listener or household job is registered.
+
+The explicit factory is `voice.house_live.open_household_worker` (flat staging
+uses `house_live`). Supply HouseRooms, its original Grant, an independent
+Observation and keyword arguments api_key, send, connect, eligible and clock.
+After admission, async connect(admission) returns an already connected
+asyncio reader and writer dedicated to that interaction. Provision the peer
+independently with the same trusted binding for serveHouseChannel. Never
+bootstrap it from a dispatch. The worker owns both ends of its local I/O
+lifetime. Await close on disconnect or shutdown, including after errors.
+
+Call observe, receive and decision on the returned worker in callback order.
+The synchronous send callback queues HA finals and adapter output as below.
+After confirmed playback, allow_followup(observation) checks membership and
+requires the trusted synchronous eligible(admission) to return True for this
+opportunity. Denial ends the interaction. Corrections during output stay in
+the same session. The controller submits successive sentences with continuous
+sample and sequence counters within each response.
+
+From the repository root with Node dependencies installed, run
+`bash scripts/house-voice-check worker-integration` for connected synthetic
+streams, `bash scripts/house-voice-check R3` for authority and isolation and
+`bash scripts/house-voice-check R4` for delayed playback and interruption.
+These checks make no claims about physical performance.
 
 Serialize membership changes and input with an Observation of the actual
 room, peers and sender SID. Check Membership before opening resources and

@@ -5,9 +5,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID
 
-from voice.house_contract import (
-    Admission, Cancel, Event, Frame, Mic, Progress, Response, Speaker, Teardown,
-)
+if __package__:
+    from .house_contract import (
+        Admission, Cancel, Event, Frame, Mic, Progress, Response, Speaker, Teardown,
+    )
+else:
+    from house_contract import (
+        Admission, Cancel, Event, Frame, Mic, Progress, Response, Speaker, Teardown,
+    )
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,9 @@
 
 import ast
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +60,31 @@ class VoiceEnvironmentSourceContractTest(unittest.TestCase):
         staged_files = {name for name in ast.literal_eval(voice_files) if name.endswith(".py")}
         missing_staging = {f"{module}.py" for module in local_modules} - staged_files
         self.assertFalse(missing_staging, f"live-eval staging omits {sorted(missing_staging)}")
+
+    def test_household_worker_modules_are_in_both_worker_sources(self):
+        root = Path(__file__).resolve().parents[2]
+        voice = root / "voice"
+        nix = (root / "nix/module.nix").read_text().split("voiceSource =", 1)[1].split("];", 1)[0]
+        production = set(re.findall(r"\.\./voice/([\w.-]+)", nix))
+        tree = ast.parse((voice / "evals/dev_stack.py").read_text())
+        staged = next(set(ast.literal_eval(node.value)) for node in ast.walk(tree)
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "voice_files" for t in node.targets))
+        with tempfile.TemporaryDirectory() as directory:
+            for name in production & staged:
+                if name.endswith((".py", ".txt")):
+                    shutil.copyfile(voice / name, Path(directory) / name)
+            subprocess.run([sys.executable, "-I", "-c", """
+import sys
+sys.path.insert(0, ".")
+import house_live, house_channel, house_room, house_rooms, house_contract
+import house_ports, house_worker, house_speech, house_responses
+assert house_channel.Dispatch is house_worker.Dispatch is house_responses.Dispatch
+assert house_room.Final is house_speech.Final is house_responses.Final
+assert house_rooms.Admission is house_ports.Admission is house_contract.Admission
+assert house_live.Observation is house_room.Observation is house_ports.Observation
+assert house_worker.household_instructions()
+"""], cwd=directory, check=True)
 
     def test_local_turn_detector_is_pinned_and_runs_offline(self):
         source = (Path(__file__).resolve().parents[2] / "nix" / "voice-env.nix").read_text()
