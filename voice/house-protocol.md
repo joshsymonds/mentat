@@ -215,3 +215,31 @@ never selects a conversation. The stream owner must consume each dispatch
 once, check active response IDs before cancellation or delivery, and close
 on malformed frames, foreign identity, teardown or EOF. Codecs perform no
 I/O and grant no authority.
+
+## Interrupted household replies
+
+TurnController runs inside one admitted conversation. The adapter checks
+membership before passing input to receive. Keep feeding the continuous mic
+stream through genuine Onset and Final. Onset immediately invalidates the
+old reply and pending HA decision. Backend cancellation, synthesis cancellation
+and sink discard carry the old response ID and run independently of input.
+Adapters must honor that fence even if a start or enqueue races cancellation.
+Teardown joins outstanding work and releases the conversation. After successful
+generation and fully confirmed playback, the adapter must call allow_followup
+only for an independently eligible follow-up or close the controller.
+
+The next delegated household request carries an audible prefix estimate.
+Each segment ends at the final frame's sample offset plus its mono sample
+count. Include consecutive whole segments ending at or below the confirmed
+sink prefix, up to 1024 characters. Missing or lost progress is explicitly
+uncertain and leaves any prior lower bound intact. Even a confirmed sample
+count cannot prove what someone heard. Captions, generation, queuing and
+elapsed time contribute nothing.
+
+Record observed tool results independently of audio. Keep errors distinct
+from completions and outstanding calls uncertain. An interrupted stream can
+have completed actions and still have an uncertain overall outcome. Never
+automatically retry. Carry at most eight recent action records with fields
+limited to 256 characters into the correction request. Reject requests over
+4096 characters rather than executing partial commands. Use only household
+instructions. Activation remains disabled.
