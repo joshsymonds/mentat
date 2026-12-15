@@ -1,7 +1,10 @@
+import type { Duplex } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Event } from './backend.ts';
+import type { ClaudeCode } from './claudecode.ts';
 import { houseTurn, type HouseAdmission, type HouseDispatch } from './house-session.ts';
+import { dispatchHousehold, type SessionTracker } from './server.ts';
 import { errorLine, toWireLine } from './wire.ts';
 
 const responseId = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
@@ -48,5 +51,100 @@ export class HouseChannel {
     const wire = event === 'error' ? errorLine('household turn failed') : toWireLine(event);
     if (wire === null) return null;
     return JSON.stringify({ ...header, event: JSON.parse(wire) as unknown }) + '\n';
+  }
+}
+
+// The caller supplies one already-admitted connection. Keep reading controls
+// while the backend is starting, streaming or draining a cancelled response.
+export async function serveHouseChannel(
+  trusted: HouseAdmission,
+  backend: ClaudeCode,
+  tracker: SessionTracker,
+  stream: Duplex,
+): Promise<void> {
+  const codec = new HouseChannel(trusted);
+  const sessionId = trusted.sessionId;
+  const consumed = new Set<string>();
+  const pending = new Set<Promise<void>>();
+  let active: { id: string; controller: AbortController } | undefined;
+
+  function deliver(id: string, event: Event | 'error'): void {
+    if (active?.id !== id || stream.destroyed) return;
+    const line = codec.encode(id, event);
+    if (line === null) return;
+    if (event === 'error' || event.kind === 'done') active = undefined;
+    // A failed write is uncertain. Never try a second write on this stream.
+    try {
+      stream.write(line);
+    } catch {
+      stream.destroy();
+    }
+  }
+
+  async function dispatch(id: string, request: HouseDispatch, signal: AbortSignal): Promise<void> {
+    tracker.beginTurn(sessionId);
+    try {
+      for await (const event of await dispatchHousehold(backend, request, signal)) {
+        if (signal.aborted || stream.destroyed) break;
+        if (event.kind === 'done' && event.result.isError) {
+          deliver(id, 'error');
+        } else if (event.kind === 'toolResult' && event.isError) {
+          deliver(id, { ...event, content: '' });
+        } else {
+          deliver(id, event);
+        }
+      }
+    } catch {
+      deliver(id, 'error');
+    } finally {
+      tracker.endTurn(sessionId);
+    }
+  }
+
+  function accept(message: Control): void {
+    if (message.kind === 'teardown') {
+      stream.destroy();
+      return;
+    }
+    const id = message.responseId;
+    if (message.kind === 'cancel') {
+      if (active?.id === id) {
+        const { controller } = active;
+        active = undefined;
+        controller.abort();
+      }
+      return;
+    }
+    if (consumed.has(id)) return;
+    consumed.add(id);
+    if (active !== undefined) throw new Error('overlapping household responses');
+    const controller = new AbortController();
+    active = { id, controller };
+    const task = dispatch(id, message.request, controller.signal).catch(() => {
+      stream.destroy();
+    });
+    pending.add(task);
+    void task.then(() => pending.delete(task));
+  }
+
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    let partial = '';
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      const lines = (partial + decoder.decode(chunk, { stream: true })).split('\n');
+      partial = lines.pop() ?? '';
+      for (const line of lines) {
+        if (stream.destroyed) return;
+        accept(codec.decode(line + '\n'));
+      }
+    }
+  } catch {
+    // Invalid framing, foreign admission and transport failures all end the
+    // connection. Neither input nor error text is safe to echo or log.
+  } finally {
+    active?.controller.abort();
+    stream.destroy();
+    await Promise.all(pending);
+    await backend.closeSession(sessionId);
   }
 }
