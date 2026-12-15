@@ -581,11 +581,11 @@ describe('ClaudeCode turns', () => {
     await backend.prestartVoiceSession('voice-android-room');
 
     expect(fake.calls).toBe(1);
-    await fake.optionsSeen[0]?.canUseTool?.('test', {}, {
+    await expect(fake.optionsSeen[0]?.canUseTool?.('test', {}, {
       signal: new AbortController().signal,
       toolUseID: 'before-turn',
-    });
-    expect(policyContexts).toEqual([{ sessionId: 'voice-android-room', meta: {} }]);
+    })).resolves.toMatchObject({ behavior: 'deny' });
+    expect(policyContexts).toEqual([]);
     expect(fake.optionsSeen[0]).toMatchObject({
       model: 'chatgpt/sol-fast',
       effort: 'low',
@@ -1818,14 +1818,19 @@ describe('idle memory write-up fork', () => {
       mcpServers: { synthetic: { type: 'http', url: 'http://127.0.0.1:9000/mcp' } },
     }));
 
-    const visible = await collect(await backend.converse({ sessionId: 'synthetic-session', text: 'synthetic user turn' }));
-    expect(visible.at(-1)).toMatchObject({ kind: 'done', result: { sessionId: 'original-cli-uuid' } });
+    const active = await backend.converse({ sessionId: 'synthetic-session', text: 'synthetic user turn' });
     const normalCanUseTool = calls[0]?.options.canUseTool;
     if (normalCanUseTool === undefined) throw new Error('normal memory policy not wired');
     await expect(normalCanUseTool('mcp__mentat__memory_save', { facts: ['Synthetic new fact.'] }, {
       signal: new AbortController().signal,
       toolUseID: 'normal-memory-save',
     })).resolves.toMatchObject({ behavior: 'allow' });
+    const visible = await collect(active);
+    expect(visible.at(-1)).toMatchObject({ kind: 'done', result: { sessionId: 'original-cli-uuid' } });
+    await expect(normalCanUseTool('mcp__mentat__memory_save', { facts: ['Synthetic new fact.'] }, {
+      signal: new AbortController().signal,
+      toolUseID: 'inactive-memory-save',
+    })).resolves.toMatchObject({ behavior: 'deny' });
     const backendWithCloseOptions: Pick<Backend, 'closeSession'> = backend;
     await backendWithCloseOptions.closeSession('synthetic-session', { writeUp: true });
 

@@ -13,6 +13,7 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
 import { AtCapacityError, type Backend, type Effort, type Event, type Turn } from './backend.ts';
+import { renderPrompt } from './config.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import { houseDispatch, houseTurn, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
@@ -215,6 +216,15 @@ const HOUSEHOLD_SURFACE = 'home-assistant';
 /** The configured MCP server whose prompt a household session carries. */
 const HA_SERVER_NAME = 'homeassistant';
 
+const HOUSEHOLD_PROMPT = [
+  'You are Mentat on a shared household speaker. Never assume who is speaking.',
+  '{{SPOKEN_STYLE}}',
+  'For room talk, TV or an accidental wake, reply with nothing at all. Use no tools.',
+  'A follow-up spoken without the wake word can be a request or background talk.',
+  'Ask only necessary questions. Use Home Assistant for devices and music. The [spoken in: <area>] line sets the default room unless another is named. This overrides instructions to ask for an area.',
+  'Use web search and everyday memory_read only as needed. Never access private memory, save facts or use phone controls.',
+].join('\n\n');
+
 /**
  * Home Assistant's own prompt as the final system-prompt section. The surface
  * rules above it win wherever the two differ.
@@ -354,7 +364,7 @@ function fileGuardHook(
  */
 export function buildOptions(
   config: ClaudeCodeConfig,
-  getContext: () => TurnContext,
+  getContext: () => TurnContext | null,
   resumeUuid?: string,
   spawnMeta?: Record<string, string>,
   callContextFor?: (toolUseID: string) => Promise<CallContext | undefined>,
@@ -406,16 +416,20 @@ export function buildOptions(
             // deny bypasses it. The active turn's meta decides, never spawnMeta.
             if (input.hook_event_name !== 'PreToolUse') return Promise.resolve({});
             const context = getContext();
-            const denial = householdDenial(context.meta.surface, input.tool_name);
+            const denial = context === null
+              ? 'No active turn'
+              : householdDenial(context.meta.surface, input.tool_name);
             if (denial === undefined) return Promise.resolve({});
-            config.logger.info('permission decision', {
-              tool: input.tool_name,
-              decision: 'deny',
-              reason: 'household allowlist',
-              session_id: context.sessionId,
-              surface: context.meta.surface ?? '',
-              user: context.meta.user ?? '',
-            });
+            if (context !== null) {
+              config.logger.info('permission decision', {
+                tool: isReservedHouseSession(context.sessionId) ? '[redacted]' : input.tool_name,
+                decision: 'deny',
+                reason: 'household allowlist',
+                session_id: context.sessionId,
+                surface: context.meta.surface ?? '',
+                user: context.meta.user ?? '',
+              });
+            }
             return Promise.resolve({
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
@@ -454,11 +468,18 @@ export function buildOptions(
     canUseTool: async (toolName, input, { toolUseID }) => {
       // Read before any wait: the decision belongs to the turn that asked.
       const context = getContext();
+      const inactive = { behavior: 'deny' as const, message: 'No active turn' };
+      if (context === null) return inactive;
       const call =
         toolName === 'mcp__mentat__end_conversation' && context.meta.surface === 'voice'
           ? await callContextFor?.(toolUseID)
           : undefined;
       const decision = await config.policy(toolName, input, context, call);
+      if (context.meta.surface === HOUSEHOLD_SURFACE) {
+        if (getContext() !== context) return inactive;
+        const denial = householdDenial(context.meta.surface, toolName);
+        if (denial !== undefined && decision.behavior === 'allow') return { behavior: 'deny', message: denial };
+      }
       return decision.behavior === 'allow'
         ? { behavior: 'allow', updatedInput: decision.updatedInput }
         : { behavior: 'deny', message: decision.message };
@@ -651,7 +672,7 @@ interface Session {
   mutex: Mutex;
   /** The ACTIVE turn's identity context — set at turn start, cleared at turn
    * end, never carried across turns (authority is per-turn). */
-  context: { current: TurnContext | null };
+  context: { current: TurnContext | null; signal?: AbortSignal | undefined; revoked?: boolean };
   /** Reset at each turn start with the context; fed from the stream. */
   toolUses: ToolUseOrder;
   recorder: Recorder;
@@ -927,8 +948,14 @@ export class ClaudeCode implements Backend {
     turn: Turn,
     timing: TurnTiming,
   ): Promise<{ session: Session; release: () => void }> {
+    turn.signal?.throwIfAborted();
     const session = await this.sessionFor(turn, timing);
+    turn.signal?.throwIfAborted();
     const release = await session.mutex.acquire();
+    if (turn.signal?.aborted) {
+      release();
+      throw new Error('Turn cancelled');
+    }
     // The session may have died while this turn waited on the previous one;
     // respawn rather than reading a dead iterator.
     if (session.dead) {
@@ -946,6 +973,7 @@ export class ClaudeCode implements Backend {
       }
       session.houseIdentity = identity;
     }
+    session.context.signal = turn.signal;
     session.context.current = { sessionId: turn.sessionId, meta: turn.meta ?? {} };
     if (turn.meta?.surface !== undefined) {
       session.lastSurface = turn.meta.surface;
@@ -1007,11 +1035,12 @@ export class ClaudeCode implements Backend {
         session.toolUses.observe(next.value);
         for (const event of this.translateAndLog(sessionId, session, next.value)) {
           if (event.kind === 'done') {
+            session.context.current = null;
             sawDone = true;
             session.completedTurns += 1;
             session.lastResult = { sessionId: event.result.sessionId };
             this.recordResume(sessionId, event.result.sessionId);
-            if (turn.meta?.surface === HOUSEHOLD_SURFACE) {
+            if (!isReservedHouseSession(sessionId) && turn.meta?.surface === HOUSEHOLD_SURFACE) {
               session.householdTurns.push({ user: turn.text, reply: event.result.text });
             }
           }
@@ -1019,12 +1048,11 @@ export class ClaudeCode implements Backend {
         }
       }
     } finally {
+      session.context.current = null;
+      session.context.signal = undefined;
       if (!sawDone && !session.dead) {
         await this.abandonTurn(sessionId, session, pending);
       }
-      // Cleared only after the abandon settles: permission decisions made
-      // while the interrupt is in flight still belong to this turn's identity.
-      session.context.current = null;
       release();
     }
   }
@@ -1035,7 +1063,7 @@ export class ClaudeCode implements Backend {
       if (event.kind === 'unknown') {
         this.logger.error('claudecode: unknown SDK message', {
           session_id: sessionId,
-          raw: JSON.stringify(event.raw).slice(0, 2000),
+          raw: isReservedHouseSession(sessionId) ? '[redacted]' : JSON.stringify(event.raw).slice(0, 2000),
         });
       }
     }
@@ -1080,7 +1108,7 @@ export class ClaudeCode implements Backend {
     } catch (error) {
       this.logger.warn('claudecode: turn abandoned, session dropped for respawn', {
         session_id: sessionId,
-        error: String(error),
+        error: isReservedHouseSession(sessionId) ? '[redacted]' : String(error),
       });
     }
     this.dropSession(sessionId, session);
@@ -1143,9 +1171,7 @@ export class ClaudeCode implements Backend {
         hooks: {
           ...(session.options.hooks ?? {}),
           PreToolUse: [
-            ...(householdWriteUp
-              ? [{ hooks: [fileGuardHook(this.config, session.options.env ?? {})] }]
-              : (session.options.hooks?.PreToolUse ?? [])),
+            { hooks: [fileGuardHook(this.config, session.options.env ?? {})] },
             {
               hooks: [async (input) => {
                 if (input.hook_event_name !== 'PreToolUse') return {};
@@ -1226,6 +1252,7 @@ export class ClaudeCode implements Backend {
   /** Marks a session dead and releases its resources. The resume uuid is
    * retained, so the conversation survives into the next spawn. */
   private dropSession(sessionId: string, session: Session, closed = false): void {
+    session.context.revoked = true;
     session.dead = true;
     session.closed ||= closed;
     this.sessions.delete(sessionId);
@@ -1279,7 +1306,7 @@ export class ClaudeCode implements Backend {
       if (session !== undefined) {
         this.dropSession(sessionId, session, true);
         this.closing.delete(sessionId);
-        if (options?.writeUp === true && await this.waitForSessionClose(sessionId, session)) {
+        if (options?.writeUp === true && !isReservedHouseSession(sessionId) && await this.waitForSessionClose(sessionId, session)) {
           session.writeUpTask ??= this.writeUp(sessionId, session);
           await session.writeUpTask;
         }
@@ -1416,18 +1443,20 @@ export class ClaudeCode implements Backend {
     // sessions; voice children use their configured model or the voice default.
     // These SDK options are fixed at spawn. The turn's meta also supplies the
     // spawn-time surface context line.
+    const trial = isReservedHouseSession(sessionId);
     const isVoice = turn.meta?.surface === 'voice';
     const config = {
       ...this.config,
       ...(turn.effort !== undefined && { effort: turn.effort }),
       ...(turn.model !== undefined && { model: turn.model }),
+      ...(trial && { systemPrompt: renderPrompt(HOUSEHOLD_PROMPT) }),
       ...(isVoice && { model: this.config.voiceModel ?? DEFAULT_VOICE_MODEL }),
     };
     // The home-assistant reference loads beside the memory index: both are
     // spawn-time reads, and neither waits on the other.
     const haPromptLoad = this.haPromptFor(turn);
     let memoryIndex: string | undefined;
-    if (this.config.memory !== undefined && this.config.systemPrompt !== undefined) {
+    if (!trial && this.config.memory !== undefined && this.config.systemPrompt !== undefined) {
       try {
         memoryIndex = await this.config.memory.index();
       } catch (error) {
@@ -1441,10 +1470,7 @@ export class ClaudeCode implements Backend {
     const toolUses = new ToolUseOrder();
     const options = buildOptions(
       config,
-      () => context.current ?? {
-        sessionId,
-        meta: isReservedHouseSession(sessionId) ? { surface: HOUSEHOLD_SURFACE } : {},
-      },
+      () => context.revoked || context.signal?.aborted ? null : context.current,
       this.resumable.get(sessionId),
       turn.meta,
       async (toolUseID) => {
@@ -1465,6 +1491,7 @@ export class ClaudeCode implements Backend {
       memoryIndex,
       haPrompt,
     );
+    if (trial) options.persistSession = false;
     const handle = this.queryFn({ prompt: queue, options });
     const session: Session = {
       queue,
@@ -1475,7 +1502,7 @@ export class ClaudeCode implements Backend {
       context,
       toolUses,
       // A prepared session has no conversation yet; adoption attaches its recorder.
-      recorder: prepared ? NULL_RECORDER : makeRecorder(this.config.recordDir, sessionId, this.logger),
+      recorder: prepared || trial ? NULL_RECORDER : makeRecorder(this.config.recordDir, sessionId, this.logger),
       options,
       completedTurns: 0,
       householdTurns: [],
@@ -1503,7 +1530,9 @@ export class ClaudeCode implements Backend {
       env: process.env,
       fetch: this.httpFetch,
       timeoutMs: HA_PROMPT_TIMEOUT_MS,
-      logger: this.logger,
+      logger: isReservedHouseSession(turn.sessionId)
+        ? { ...this.logger, warn: message => { this.logger.warn(message, { session_id: turn.sessionId }); } }
+        : this.logger,
       sessionId: turn.sessionId,
     });
   }

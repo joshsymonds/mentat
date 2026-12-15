@@ -4,6 +4,7 @@
 // cached on the session, because the conversation is memory and authority is
 // per-turn. Future tiers/step-up live here without touching the architecture.
 
+import { isReservedHouseSession } from './house-session.ts';
 import type { Logger } from './log.ts';
 
 /** The identity context of the turn that initiated a tool call. */
@@ -68,6 +69,7 @@ export function householdDenial(surface: string | undefined, toolName: string): 
  */
 export function turnPolicy(logger: Logger): PolicyFn {
   return (toolName, input, context, call) => {
+    const tool = isReservedHouseSession(context.sessionId) ? '[redacted]' : toolName;
     const surface = context.meta.surface ?? '';
     const user = context.meta.user ?? '';
     if (
@@ -76,7 +78,7 @@ export function turnPolicy(logger: Logger): PolicyFn {
       toolName !== 'mcp__mentat__end_conversation'
     ) {
       logger.info('permission decision', {
-        tool: toolName,
+        tool,
         decision: 'deny',
         reason: 'interpreter mode restriction',
         session_id: context.sessionId,
@@ -93,7 +95,7 @@ export function turnPolicy(logger: Logger): PolicyFn {
       surface !== 'voice'
     ) {
       logger.info('permission decision', {
-        tool: toolName,
+        tool,
         decision: 'deny',
         reason: 'non-voice surface',
         session_id: context.sessionId,
@@ -107,7 +109,7 @@ export function turnPolicy(logger: Logger): PolicyFn {
     }
     if (toolName === 'mcp__mentat__end_conversation' && call?.followsUnspokenTool === true) {
       logger.info('permission decision', {
-        tool: toolName,
+        tool,
         decision: 'deny',
         reason: 'unspoken tool result',
         session_id: context.sessionId,
@@ -123,7 +125,7 @@ export function turnPolicy(logger: Logger): PolicyFn {
     const householdMessage = householdDenial(context.meta.surface, toolName);
     if (householdMessage !== undefined) {
       logger.info('permission decision', {
-        tool: toolName,
+        tool,
         decision: 'deny',
         reason: 'household allowlist',
         session_id: context.sessionId,
@@ -133,7 +135,7 @@ export function turnPolicy(logger: Logger): PolicyFn {
       return { behavior: 'deny', message: householdMessage };
     }
     logger.info('permission decision', {
-      tool: toolName,
+      tool,
       decision: 'allow',
       session_id: context.sessionId,
       surface,

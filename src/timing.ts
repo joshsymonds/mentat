@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 
 import { z } from 'zod';
 
+import { isReservedHouseSession } from './house-session.ts';
 import type { Turn } from './backend.ts';
 
 /** The default clock: monotonic, so offsets never run backwards with wall time. */
@@ -213,7 +214,8 @@ export class TurnTiming {
       fields.origin = this.origin;
     }
     fields.outcome = outcome;
-    if (failure !== undefined) {
+    const trial = isReservedHouseSession(this.sessionId);
+    if (!trial && failure !== undefined) {
       fields.error = failure;
     }
     if (this.readyMs !== undefined) {
@@ -226,7 +228,7 @@ export class TurnTiming {
       fields.model_requests = this.modelRequestMs.length;
       fields.model_request_ms = [...this.modelRequestMs];
     }
-    if (this.toolCalls.size > 0) {
+    if (!trial && this.toolCalls.size > 0) {
       fields.tools = [...this.toolCalls.values()].map(toolFields);
     }
     if (this.firstTextMs !== undefined) {
@@ -246,7 +248,7 @@ export class TurnTiming {
     }
     // Only a session spawned for or prepared before this turn read its init here.
     if (
-      this.mcpServers !== undefined &&
+      !trial && this.mcpServers !== undefined &&
       (this.origin === 'spawned' || this.origin === 'prepared')
     ) {
       fields.mcp_servers = this.mcpServers;

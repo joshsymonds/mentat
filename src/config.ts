@@ -38,7 +38,7 @@ const DEFAULT_LISTEN = '127.0.0.1:8484';
 const DEFAULT_MAX_SESSIONS = 16;
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 
-function renderPrompt(template: string): string {
+export function renderPrompt(template: string): string {
   const marker = '{{SPOKEN_STYLE}}';
   if (!template.includes(marker)) return template;
   const style = readFileSync(new URL('../voice/spoken-style.txt', import.meta.url), 'utf8').trim();
