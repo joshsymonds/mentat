@@ -262,14 +262,16 @@ cancellation to the response owner. Only sink feedback supplies progress.
 Supply processed 16 kHz mono mic packets of 5–20 ms throughout playback.
 Highly correlated copies of recent speaker PCM become equal-duration silence
 before both Silero onset detection and continuous Scribe transcription.
-During playback, including gaps between segments, Scribe must recognize
-an interruption cue at the start of the final transcript. Interim words
-can change and cannot retire audio. Supported cues include “stop”, “wait”,
-“actually” and “make it”. “No” must be followed by a cue, as in “no, wait”.
-This adds the recognizer’s end-of-speech delay to an intentional interruption.
-Other transcripts cannot start a turn while the reply plays. Once playback
-ends, ordinary follow-ups are allowed. VAD alone remains suppressed for
-two seconds after the last audio frame. Partial text stays in the worker.
+During playback, including gaps between segments, a person can interrupt
+with ordinary speech. Silero must detect sustained speech and the last
+100 ms of microphone input must be distinct from the speaker reference.
+A growing Scribe partial that preserves at least two distinct-from-reply
+words can then stop playback. Only a final transcript reaches routing.
+An independent final can also interrupt directly. Explicit corrections such
+as “stop” or “actually” remain a fallback if local speech evidence is weak.
+Once playback ends, ordinary follow-ups are allowed. VAD alone remains
+suppressed for two seconds after the last audio frame. Partial text stays
+in the worker.
 The echo filter compares the last 64 output words, including incomplete
 trailing words, close spellings, articles and fillers. A spoken cue can
 also be filtered as echo. Accepted finals keep their original text
@@ -277,8 +279,10 @@ and receive consecutive sequence numbers. These checks cannot distinguish
 every echo or a nearby TV from a person.
 The household profile and shared instructions stay separate from phone state.
 
-Submit the response text once to synthesis. Each request covers at most
-100 characters and yields one complete segment with at most 20 seconds of
+Submit the response text once to synthesis. The household worker preserves
+ordinary sentences, including titles and decimal numbers across text deltas.
+Above 36 words or 240 characters the synthesizer prefers a clause break,
+then whitespace. Each request yields one segment with at most 20 seconds of
 16 kHz PCM in frames of at most 20 ms. Segment bounds come from actual
 sample counts. After the first frame of a daemon reply segment is enqueued,
 the worker can prepare one subsequent segment while the current one plays.

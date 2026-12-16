@@ -189,6 +189,108 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         transcript(stt.SpeechEventType.FINAL_TRANSCRIPT, "Make it shorter")
         self.assertEqual(await anext(speech.events()), Final(key, 0, "Make it shorter"))
 
+    def test_spoken_boundaries_across_text_deltas(self):
+        from voice.house_worker import SpeechChunker
+
+        chunks = SpeechChunker()
+        self.assertEqual(chunks.feed("Dr. M. Bell measured 3."), [])
+        self.assertEqual(chunks.feed("25 miles. Next."), ["Dr. M. Bell measured 3.25 miles.", " Next."])
+
+    async def test_distorted_echo_cannot_establish_independent_speech(self):
+        import numpy as np
+
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        key, rid = grant.identity.interaction_id, UUID(int=17)
+        rng = np.random.default_rng(7)
+        for i in range(5):
+            source = rng.integers(-5000, 5000, 320)
+            mic = source + rng.integers(-4000, 4000, 320)
+            await room.enqueue(Speaker(key, i, i*320, 16000, source.astype("<i2").tobytes(), rid))
+            for j, part in enumerate(np.split(mic, 4)):
+                n = i * 4 + j
+                await speech.push(Mic(key, n, n*80, 16000, part.astype("<i2").tobytes()))
+        speech._vad.output.put_nowait(SimpleNamespace(
+            type=vad.VADEventType.INFERENCE_DONE, speaking=True, speech_duration=.32, probability=.95))
+        await asyncio.sleep(0)
+        speech._scribe.output.put_nowait(SimpleNamespace(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[SimpleNamespace(text="A distant hill")]))
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+
+    async def test_natural_interruption_stops_early_and_routes_only_final(self):
+        from voice.house_ports import Onset
+        from voice.house_speech import words
+
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        key, rid = grant.identity.interaction_id, UUID(int=7)
+        speech._next_segment = (rid, 0, words("The King had never visited that village."))
+        await room.enqueue(Speaker(key, 0, 0, 16000, bytes(640), rid))
+
+        await speech.push(Mic(key, 0, 0, 16000, bytes(range(160)) * 4))
+
+        def partial(text):
+            speech._scribe.output.put_nowait(SimpleNamespace(
+                type=stt.SpeechEventType.INTERIM_TRANSCRIPT, alternatives=[SimpleNamespace(text=text)]))
+
+        speech._vad.output.put_nowait(SimpleNamespace(
+            type=vad.VADEventType.INFERENCE_DONE, speaking=True, speech_duration=.32, probability=.95))
+        await asyncio.sleep(0)
+        for guess in ("The King", "The King had", "The King had never", "Tell me", "Tell me"):
+            partial(guess)
+        await asyncio.sleep(0)
+        self.assertTrue(speech._events.empty())
+        partial("Tell me more")
+        partial("Tell me more about the")
+        await asyncio.sleep(0)
+        self.assertEqual(speech._events.get_nowait(), Onset(key))
+        self.assertTrue(speech._events.empty())
+        await speech.cancel(Cancel(key, rid))
+        text = "Tell me more about the King."
+        speech._scribe.output.put_nowait(SimpleNamespace(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[SimpleNamespace(text=text)]))
+        await asyncio.sleep(0)
+        self.assertEqual(speech._events.get_nowait(), Final(key, 0, text))
+        self.assertTrue(speech._events.empty())
+
+    async def test_unprompted_questions_and_statements_can_interrupt_without_partials(self):
+        from voice.house_speech import words
+
+        grant, obs = self.issue()
+        room = await self.open(grant, obs)
+        speech = room.speech
+        key = grant.identity.interaction_id
+        for n, text in enumerate(("Tell me more about the King.", "Where was he born?",
+                                  "I think she was right.", "Faster!")):
+            rid = UUID(int=10+n)
+            speech._next_segment = (rid, 0, words("The King had never visited that village."))
+            await room.enqueue(Speaker(key, 0, 0, 16000, bytes(640), rid))
+            await speech.push(Mic(key, n, n*320, 16000, bytes(range(160)) * 4))
+            speech._vad.output.put_nowait(SimpleNamespace(
+                type=vad.VADEventType.INFERENCE_DONE, speaking=True, speech_duration=.32, probability=.95))
+            await asyncio.sleep(0)
+            speech._scribe.output.put_nowait(SimpleNamespace(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[SimpleNamespace(text=text)]))
+            await asyncio.sleep(0)
+            self.assertEqual(speech._events.get_nowait(), Final(key, n, text))
+
+    def test_synthesis_keeps_sentences_and_prefers_clause_breaks(self):
+        from voice.house_speech import pieces
+
+        sentence = ("The King led the expedition to a small village on the other side of the "
+                    "mountain where his oldest friend had built a home.")
+        self.assertEqual(list(pieces(sentence)), [sentence])
+        first = sentence[:-1] + ", "
+        second = "and " + sentence
+        self.assertEqual(list(pieces(first + second)), [first, second])
+        for text in ("a " * 105, "x" * 800):
+            parts = list(pieces(text))
+            self.assertEqual("".join(parts), text)
+            self.assertTrue(all(len(s) <= 240 and len(s.split()) <= 36 for s in parts))
+
     async def test_revised_partial_cannot_cancel_an_uninterrupted_story(self):
         grant, obs = self.issue()
         room = await self.open(grant, obs)
@@ -284,7 +386,7 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         for stream, length in zip(streams, [330, 7]):
             stream.output.put_nowait(SimpleNamespace(frame=rtc.AudioFrame(bytes(length * 2), 16000, 1, length)))
             stream.output.put_nowait(None)
-        text = "hello " * 20
+        text = "hi " * 42
         with patch.object(elevenlabs.TTS, "synthesize", side_effect=streams) as synth:
             parts = [s async for s in speech.synthesize(response, text)]
             self.assertEqual([s.text for s in parts], [c.args[0] for c in synth.call_args_list])

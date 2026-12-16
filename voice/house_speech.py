@@ -37,7 +37,7 @@ def words(text):
     return re.findall(r"\w+", text.casefold())
 
 
-def interruption(tokens):
+def explicit_correction(tokens):
     # "No" alone and narrative phrases like "no one" are too ambiguous.
     if tokens[:1] == ["no"]:
         tokens = tokens[1:]
@@ -97,8 +97,22 @@ async def bounded_close(*operations):
 
 
 def pieces(text: str):
-    while len(text) > 100:
-        end = text.rfind(" ", 0, 100) + 1 or 100
+    """One prosodic unit per request, bounded for the 20 s PCM budget."""
+    while text:
+        limit = min(len(text), 240)
+        for n, match in enumerate(re.finditer(r"\S+", text[:limit])):
+            if n == 36:
+                limit = match.start()
+                break
+        if limit == len(text):
+            break
+        # Leave both sides of a long sentence enough context for phrasing.
+        clauses = [m.end() for m in re.finditer(r"(?:[,;:]\s+|[—–]\s*)", text[:limit])
+                   if m.end() >= limit // 3]
+        if clauses:
+            end = min(clauses, key=lambda i: abs(i - len(text) // 2))
+        else:
+            end = max((m.end() for m in re.finditer(r"\s+", text[:limit])), default=limit)
         yield text[:end]
         text = text[end:]
     if text:
@@ -119,6 +133,9 @@ class HouseSpeech:
         self._next_segment = None
         self._echo_until = 0.0
         self._playing = None
+        self._partial = []
+        self._near_until = 0.0
+        self._capture = b""
         self._sequence = self._samples = 0
         self._retired = set()
         self._continuation = None
@@ -170,20 +187,40 @@ class HouseSpeech:
                 if self._closed:
                     return
                 playing = self._playing is not None
-                recent = playing or time.monotonic() < self._echo_until
-                if stream is self._vad and event.type == vad.VADEventType.START_OF_SPEECH:
-                    # Local VAD hears speaker bleed too. Keep feeding Scribe
-                    # throughout playback and confirm interruptions on words.
-                    if not recent:
+                now = time.monotonic()
+                recent = playing or now < self._echo_until
+                if stream is self._vad:
+                    if not recent and event.type == vad.VADEventType.START_OF_SPEECH:
                         self._events.put_nowait(Onset(self.id))
-                elif stream is self._scribe and event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
-                    # A provisional cue can disappear on the very next update.
-                    # Only a committed correction may retire playing audio.
+                    elif (playing and event.type == vad.VADEventType.INFERENCE_DONE
+                          and event.speaking and event.speech_duration >= .16
+                          and event.probability >= .7 and any(self._capture)
+                          and not self._echo(self._capture, .5)):
+                        # Keep the evidence through the provider's commit delay.
+                        self._near_until = now + ECHO_TAIL
+                elif stream is self._scribe and event.type in (
+                        stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT):
                     text = event.alternatives[0].text
                     tokens = words(text)
-                    if not tokens or (playing and not interruption(tokens)):
+                    near = now < self._near_until
+                    previous, self._partial = self._partial, []
+                    interim = event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+                    if not interim:
+                        self._near_until = 0.0
+                    if not tokens or (recent and repeats_reply(tokens, self._spoken)):
                         continue
-                    if recent and repeats_reply(tokens, self._spoken):
+                    if interim:
+                        # An expanding hypothesis must preserve two words of
+                        # independent speech. Duplicates and revisions don't count.
+                        if playing and near:
+                            if (len(previous) >= 2 and len(tokens) > len(previous)
+                                    and tokens[:len(previous)] == previous):
+                                self.playback_ended()
+                                self._events.put_nowait(Onset(self.id))
+                            else:
+                                self._partial = tokens
+                        continue
+                    if playing and not (near or explicit_correction(tokens)):
                         continue
                     if playing:
                         self.playback_ended()
@@ -222,16 +259,18 @@ class HouseSpeech:
 
     def playback_ended(self):
         self._playing = None
+        self._near_until = 0.0
+        self._partial = []
 
-    def _echo(self, pcm):
+    def _echo(self, pcm, threshold=.95):
         # Reject strongly correlated copies even across packet boundaries.
-        if len(self._reference) < len(pcm):
+        if not pcm or len(self._reference) < len(pcm):
             return False
         mic = np.frombuffer(pcm, "<i2").astype(float)
         ref = np.frombuffer(self._reference, "<i2").astype(float)
         energy = np.concatenate(([0.0], np.cumsum(ref * ref)))
         power = energy[len(mic):] - energy[:-len(mic)]
-        return np.any(np.correlate(ref, mic)**2 > 0.95**2 * power * (mic @ mic))
+        return np.any(np.correlate(ref, mic)**2 > threshold**2 * power * (mic @ mic))
 
     async def push(self, frame: Mic):
         self._check(frame)
@@ -241,6 +280,10 @@ class HouseSpeech:
             raise ValueError("invalid processed microphone stream")
         self._sequence += 1
         self._samples += len(pcm) // 2
+        # Weaker copies still go to Scribe, but cannot establish voice
+        # activity on their own. Compare across 100 ms for that decision:
+        # short voiced packets often correlate even between different people.
+        self._capture = (self._capture + pcm)[-2 * RATE // 10:]
         if self._echo(pcm):
             pcm = bytes(len(pcm))
         audio = rtc.AudioFrame(pcm, RATE, 1, len(pcm) // 2)
@@ -339,6 +382,8 @@ class HouseSpeech:
             return
         self._closed = True
         self._spoken.clear()
+        self._capture = b""
+        self._partial.clear()
         self._next_segment = None
         self._reference = b""
         tasks = list(self._readers)

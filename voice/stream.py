@@ -114,7 +114,7 @@ class CommentaryChunker:
                 (
                     index
                     for index, char in enumerate(self._buffer)
-                    if char in ".?!\n"
+                    if char in ".?!\n" and self._boundary(index)
                 ),
                 None,
             )
@@ -128,6 +128,9 @@ class CommentaryChunker:
             piece, self._buffer = self._take_piece(self._buffer)
             output.append(piece)
         return output
+
+    def _boundary(self, index: int) -> bool:
+        return True
 
     def flush(self) -> list[str]:
         """Emit all remaining text, splitting oversized pieces safely."""

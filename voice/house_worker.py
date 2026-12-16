@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field, replace
 
 if __package__:
@@ -16,6 +17,19 @@ else:
     from house_responses import Dispatch, Final, Local
     from profiles import household_instructions
     from stream import CommentaryChunker, ToolResult, ToolStart, TurnDone, TurnFailure, TurnStream
+
+
+class SpeechChunker(CommentaryChunker):
+    """A period inside a name or number doesn't end a spoken sentence."""
+
+    def _boundary(self, index):
+        if self._buffer[index] != ".":
+            return True
+        before = self._buffer[:index]
+        after = self._buffer[index+1:]
+        if before[-1:].isdigit() and (not after or after[0].isdigit()):
+            return False  # The next delta can complete a decimal.
+        return not re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|St|[A-Z])$", before)
 
 
 @dataclass
@@ -165,7 +179,7 @@ class TurnController:
         if self.active is not reply:
             return
         parser = TurnStream()
-        chunks = CommentaryChunker()
+        chunks = SpeechChunker()
         async for event in self.ports.daemon.stream(dispatch):
             if self.active is not reply:
                 return
