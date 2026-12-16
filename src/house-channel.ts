@@ -69,6 +69,10 @@ export async function serveHouseChannel(
   void backend[housePrestart](trusted).catch(() => undefined);
   const consumed = new Set<string>();
   const pending = new Set<Promise<void>>();
+  // Generation can finish seconds before playback stops. Keep the last
+  // allocation addressable after done, independently of the in-flight task.
+  let latest: string | undefined;
+  let reset = false;
   let active: { id: string; controller: AbortController } | undefined;
 
   function deliver(id: string, event: Event | 'error'): void {
@@ -87,6 +91,13 @@ export async function serveHouseChannel(
   async function dispatch(id: string, request: HouseDispatch, signal: AbortSignal): Promise<void> {
     tracker.beginTurn(sessionId);
     try {
+      if (reset) {
+        reset = false;
+        // Snapshot earlier dispatches before this one joins pending. Drain
+        // cancelled tools, then drop the private child and its unseen text.
+        await Promise.all(pending);
+        await backend.closeSession(sessionId);
+      }
       for await (const event of await dispatchHousehold(backend, request, signal)) {
         if (signal.aborted || stream.destroyed) break;
         if (event.kind === 'done' && event.result.isError) {
@@ -111,6 +122,7 @@ export async function serveHouseChannel(
     }
     const id = message.responseId;
     if (message.kind === 'cancel') {
+      if (latest === id) reset = true;
       if (active?.id === id) {
         const { controller } = active;
         active = undefined;
@@ -122,6 +134,7 @@ export async function serveHouseChannel(
     consumed.add(id);
     if (active !== undefined) throw new Error('overlapping household responses');
     const controller = new AbortController();
+    latest = id;
     active = { id, controller };
     const task = dispatch(id, message.request, controller.signal).catch(() => {
       stream.destroy();

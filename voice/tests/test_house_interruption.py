@@ -196,6 +196,38 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(previous["progress"], "confirmed lower bound")
         print("late: generated segments=3, queued samples=8, confirmed=7, estimated segments=1")
 
+    async def test_written_context_omits_buffer_tail_and_survives_two_interruptions(self):
+        original = self.synth.synthesize
+
+        async def long_second(response, text):
+            async for segment in original(response, text):
+                if text == " Second.":
+                    frames = tuple(Speaker(self.key, i+2, 4+i*480, 24000, bytes(960),
+                                           response.response_id) for i in range(105))
+                    segment = Segment(text, frames)
+                yield segment
+
+        self.synth.synthesize = long_second
+        first = await self.turn("tell a story")
+        # At 24 kHz, the last two seconds are withheld for buffering and detection.
+        with self.assertRaises(ValueError):
+            self.worker.written(first, 99999)
+        self.worker.written(first, 48004)
+        second = await self.turn("who is she")
+        previous = self.request()["previous"]
+        self.assertEqual(previous["unconfirmed_earlier_audio"], "First.")
+        self.assertEqual(previous["audible_prefix_estimate"], "")
+        self.assertEqual(previous["progress"], "uncertain")
+        self.worker.written(first, 99999)  # stale credit
+        self.worker.written(second, 100)
+        await self.turn("go on")
+        previous = self.request()["previous"]
+        self.assertEqual(previous["unconfirmed_earlier_audio"], "")
+        self.assertEqual(previous["prior_request"], "who is she")
+        self.assertEqual(previous["earlier_turns"][0]["prior_request"], "tell a story")
+        self.assertNotIn("Second.", str(previous))
+        self.assertNotIn("Third.", str(previous))
+
     async def test_missing_progress_marks_uncertainty_without_inventing_hearing(self):
         await self.turn()
         second = await self.turn("change")

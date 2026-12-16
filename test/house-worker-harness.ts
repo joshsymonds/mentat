@@ -148,6 +148,8 @@ await Promise.all(runs);
 await backend.close();
 clean &&= !markers.some(m => logs.join('').includes(m));
 console.log(JSON.stringify({ clean, children, actions, interrupts, closed, turns: prompts.length,
+  bounded: prompts.filter(p => p.includes('"request": "Actually, correction') &&
+    p.includes('initial orchidX') && p.includes('First.') && !p.includes('Second.')).length,
   corrections: prompts.filter(p => p.includes('"request": "Actually, correction') &&
     p.includes('"audible_prefix_estimate": "First."') && p.includes('result-orchidX') &&
     p.includes('"status": "completed"') && p.includes('"stream": "uncertain"')).length }));

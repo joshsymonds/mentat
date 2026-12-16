@@ -163,7 +163,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["interrupts"], [0])
         self.assertCountEqual(report["closed"], [0, 1, 2])
 
-    async def test_correction_and_allowed_followup_reuse_only_the_verified_session(self):
+    async def test_correction_replaces_child_and_allowed_followup_keeps_it(self):
         sat = await self.satellite(0)
         proc = await self.start(sat)
         await self.ask(sat, "local", Local.HANDLED)
@@ -179,7 +179,22 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             await sat.worker.allow_followup(sat.obs)
         self.assertTrue(sat.speech._closed)
         report = await self.finish(proc)
-        self.assertEqual((report["children"], report["turns"]), ([0], 3))
+        self.assertEqual((report["children"], report["turns"]), ([0, 0], 3))
+
+    async def test_two_interruptions_after_generation_discard_unplayed_text(self):
+        sat = await self.satellite(0)
+        proc = await self.start(sat)
+        for command in ("initial", "Actually, correction", "Actually, correction again"):
+            await self.ask(sat, command)
+            # Generation and queueing can finish long before the listener hears it.
+            await asyncio.gather(*sat.worker.controller.active.tasks)
+            await self.progress(sat, 320)
+        await sat.worker.close()
+        report = await self.finish(proc)
+        self.assertEqual(report["children"], [0, 0, 0])
+        self.assertEqual(report["interrupts"], [])
+        self.assertEqual(report["actions"], [0])
+        self.assertEqual(report["bounded"], 2)
 
     async def test_real_channel_preserves_interrupted_prompt_and_never_replays_actions(self):
         sat = await self.satellite(0)

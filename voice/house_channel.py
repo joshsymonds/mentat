@@ -133,6 +133,7 @@ class PrivateDaemon:
         self.codec = HouseChannel(admission)
         self.writer = writer
         self.active = None
+        self.latest = None
         self.consumed = {}
         self.closing = False
         self.reader = asyncio.create_task(self._read(reader, disconnected))
@@ -164,7 +165,7 @@ class PrivateDaemon:
         key = str(response.response_id)
         if self.closing or self.active or key in self.consumed:
             raise ValueError("inactive or overlapping dispatch")
-        self.active = self.consumed[key] = response
+        self.latest = self.active = self.consumed[key] = response
         events = self.events = asyncio.Queue(maxsize=512)
         await self._send(dispatch)
         while True:
@@ -174,8 +175,9 @@ class PrivateDaemon:
                 return
 
     async def cancel(self, event: Cancel):
-        if not self.closing and self.active == Response(event.interaction_id, event.response_id):
-            self.active = None
+        # Even after generation ends, playback can still be interrupted.
+        if not self.closing and self.latest == Response(event.interaction_id, event.response_id):
+            self.latest = self.active = None
             await self._send(event)
 
     async def teardown(self, event: Teardown):

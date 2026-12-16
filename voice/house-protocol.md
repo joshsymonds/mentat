@@ -232,6 +232,11 @@ uses its own binding. Only server code can invoke dispatchHousehold.
 After admission the private channel starts its isolated child without
 a user message. Tool authority begins only on dispatch. Channel shutdown
 closes the child even if every request was handled locally.
+Cancellation still applies to the latest response after generation ends.
+Before a subsequent dispatch the server drains the cancelled turn and drops
+the private SDK child. The same verified interaction starts a fresh child
+without resuming the unseen reply. An ordinary completed follow-up can
+reuse the current child.
 
 Return kind event with responseId and an event object from the existing
 daemon wire encoder. Feed DaemonEvent.wire to TurnStream for that response.
@@ -307,7 +312,22 @@ count. Include consecutive whole segments ending at or below the confirmed
 sink prefix, up to 1024 characters. Missing or lost progress is explicitly
 uncertain and leaves any prior lower bound intact. Even a confirmed sample
 count cannot prove what someone heard. Captions, generation, queuing and
-elapsed time contribute nothing.
+elapsed time contribute nothing to this field.
+
+For a paced sink, call written(response, samples) on each successful write
+credit. Keep this count separate from sink confirmation. Only whole segments
+ending at least two seconds of audio before that count can supply additional
+context in unconfirmed_earlier_audio. This heuristic allows for recognition
+and buffering delays. It cannot establish what someone heard. Prefer recent
+segments within the remaining 1024-character budget. Never include pending
+synthesis or a partially delivered segment. After an authorized end of
+delivery, finish_delivery can retire a fully written response without
+changing its confirmed sample count. Follow-up eligibility still applies.
+
+The correction request includes the previous request and up to two earlier
+exchanges from this interaction, omitting historical requests longer than
+1024 characters. Historical data grants no authority. The model should
+reintroduce uncertain details and ask when it lacks a point to resume.
 
 Record observed tool results independently of audio. Keep errors distinct
 from completions and outstanding calls uncertain. An interrupted stream can

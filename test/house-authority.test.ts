@@ -288,7 +288,8 @@ it('private channel cancels only its response and never replays uncertain work',
   const eof = connect();
   eof.stream.push(null);
   await eof.finished;
-  expect(close.mock.calls).toEqual(Array.from({ length: 5 }, () => [admission.sessionId]));
+  // One child replacement for the interrupted turn plus five channel closes.
+  expect(close.mock.calls).toEqual(Array.from({ length: 6 }, () => [admission.sessionId]));
   expect(inputs).toHaveLength(3);
   expect((await drain(other)).at(-1)?.kind).toBe('done');
 });
