@@ -1809,7 +1809,7 @@ class DevStack:
             check=True, capture_output=True, text=True,
         )
         voice_files = [
-            "agent.py", "persona.md", "profiles.py", "spoken-style.txt", "preconnect.py", "request.py", "stream.py", "voices.py",
+            "agent.py", "voice_history.py", "persona.md", "profiles.py", "spoken-style.txt", "preconnect.py", "request.py", "stream.py", "voices.py",
             "house_rooms.py", "house_contract.py", "house_live.py", "house_channel.py",
             "house_responses.py", "house_room.py", "house_speech.py", "house_ports.py", "house_worker.py",
             "caller.py",

@@ -25,6 +25,7 @@ import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { appendIfFits, MESSAGE_BYTES, RECALL_BYTES, SESSION_RECALL_BYTES, SYSTEM_BYTES } from './prompt-budget.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
+import { TurnHistory } from './turn-history.ts';
 import { recallQuestion, roomObservation } from './turn-context.ts';
 import { localEvents, routeVoice } from './voice-routing.ts';
 import { Translator } from './translate.ts';
@@ -961,12 +962,13 @@ export class ClaudeCode implements Backend {
     await this.sessionFor({ ...turn, text: '' });
   }
 
-  async [houseDispatch](request: HouseDispatch, signal?: AbortSignal): Promise<AsyncIterable<Event>> {
-    return this.runTurn(houseTurn(request, signal));
+  async [houseDispatch](request: HouseDispatch, signal?: AbortSignal, historyId?: string): Promise<AsyncIterable<Event>> {
+    return this.runTurn({ ...houseTurn(request, signal), ...(historyId && { historyId }) });
   }
 
   private async runTurn(turn: Turn): Promise<AsyncIterable<Event>> {
     const timing = new TurnTiming(this.now, turn);
+    timing.history = TurnHistory.open(turn, this.config.devices?.call(turn.sessionId)?.device.owner);
     try {
       if (turn.sessionId === '') {
         throw new Error('claudecode: turn requires a sessionId');
@@ -978,7 +980,9 @@ export class ClaudeCode implements Backend {
       }
       return this.loggedTurn(timing, this.streamTurn(turn, session, release, false, timing));
     } catch (error) {
-      this.logger.info('turn timing', timing.summary(String(error)));
+      const summary = timing.summary(String(error));
+      timing.history?.finish(summary);
+      this.logger.info('turn timing', summary);
       throw error;
     }
   }
@@ -991,12 +995,17 @@ export class ClaudeCode implements Backend {
   private async *loggedTurn(timing: TurnTiming, events: AsyncGenerator<Event> | Iterable<Event>): AsyncGenerator<Event> {
     let failure: string | undefined;
     try {
-      yield* events;
+      for await (const event of events) {
+        timing.history?.output(event);
+        yield event;
+      }
     } catch (error) {
       failure = String(error);
       throw error;
     } finally {
-      this.logger.info('turn timing', timing.summary(failure));
+      const summary = timing.summary(failure);
+      timing.history?.finish(summary);
+      this.logger.info('turn timing', summary);
     }
   }
 
@@ -1130,6 +1139,8 @@ export class ClaudeCode implements Backend {
       if (this.sessions.get(turn.sessionId) !== session) throw new Error('Voice session closed');
       if (route.reply !== undefined) {
         timing.markReady();
+        timing.markLocal();
+        timing.history?.route(turn);
         return { session, release, reply: route.reply };
       }
       clock = route.clock;
@@ -1180,6 +1191,7 @@ export class ClaudeCode implements Backend {
       }
     }
     session.queue.push(userMessage(message));
+    timing.history?.route(turn, { model: session.options.model ?? 'default', bytes: Buffer.byteLength(message) });
     timing.markReady();
     return { session, release };
   }
@@ -1228,6 +1240,7 @@ export class ClaudeCode implements Backend {
         }
         messagesRead += 1;
         timing.observe(next.value);
+        timing.history?.observe(next.value);
         session.recorder.write(next.value);
         session.toolUses.observe(next.value);
         for (const event of this.translateAndLog(sessionId, session, next.value)) {

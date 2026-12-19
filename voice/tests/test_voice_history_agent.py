@@ -48,6 +48,7 @@ class Handle:
 class Session:
     def __init__(self):
         self.handlers = {}
+        self.output = object()
         self.current_speech = None
         self.spoken = []
         self.started = asyncio.Event()
@@ -287,3 +288,21 @@ class PhoneHistoryTests(unittest.IsolatedAsyncioTestCase):
                 await self.close()
                 self.assertEqual(self.session.spoken, ["reply"])
                 self.history.assert_not_called()
+
+
+class UsageTest(unittest.TestCase):
+    def test_usage_is_numeric_only_and_session_scoped(self):
+        session = Session()
+        worker.log_turn_metrics(session, SimpleNamespace(
+            session=SESSION, stt_model="scribe", tts_model="flash"))
+        emit = session.handlers["metrics_collected"][0]
+        with patch.object(worker, "history") as record:
+            emit(SimpleNamespace(type="vad_metrics"))
+            record.assert_not_called()
+            emit(SimpleNamespace(type="stt_metrics", audio_duration=2.4, label="private"))
+            record.assert_called_once_with(SESSION, "stt.usage", model="scribe",
+                                           metrics={"stt_audio_seconds": 2.4})
+            emit(SimpleNamespace(metrics=SimpleNamespace(
+                type="tts_metrics", characters_count=44, cancelled=True, request_id="private")))
+            record.assert_called_with(SESSION, "tts.usage", model="flash",
+                                      metrics={"tts_characters": 44, "cancelled": True})

@@ -17,6 +17,7 @@ import type { ClaudeCode } from './claudecode.ts';
 import { houseDispatch, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
 import { ROUTE_HEADER, type PhoneHub } from './phone-hub.ts';
+import { history } from './voice-history.ts';
 import type { Device } from './devices.ts';
 import { MESSAGE_BYTES } from './prompt-budget.ts';
 import { handleMcp, type McpDependencies } from './mcp.ts';
@@ -96,8 +97,9 @@ export function dispatchHousehold(
   backend: ClaudeCode,
   request: HouseDispatch,
   signal?: AbortSignal,
+  historyId?: string,
 ): Promise<AsyncIterable<Event>> {
-  return backend[houseDispatch](request, signal);
+  return backend[houseDispatch](request, signal, historyId);
 }
 
 export function createHandler(
@@ -118,6 +120,20 @@ export function createHandler(
         if (body === undefined || res.destroyed) return;
         const result = await hub.arbiter.claim(device.id, device.kind, body, controller.signal);
         if (!controller.signal.aborted) sendJson(res, result);
+        if (device.owner !== 'justin' && process.env.MENTAT_HISTORY_SOCKET) {
+          const fields = z.object({
+            satellite: z.string().optional(), confidence: z.number(), quality: z.number().optional(),
+            active: z.boolean(), headset: z.boolean(),
+          }).safeParse(body);
+          if (fields.success) {
+            const { satellite, confidence, quality, active, headset } = fields.data;
+            history({
+              session: 'wake-' + result.id, event: 'wake.result', device: satellite ?? device.id,
+              outcome: result.won ? 'won' : 'lost', claim: result.id,
+              metrics: { confidence, active, headset, ...(quality !== undefined && { quality }) },
+            });
+          }
+        }
       }).catch((error: unknown) => {
         if (!res.destroyed) fail(res, error instanceof RangeError ? 503 : 400, 'wake unavailable');
       });
@@ -267,6 +283,7 @@ async function handleConversation(
     return; // response already written (or the client is gone)
   }
 
+  let historyId: string | undefined;
   if (parsed.voiceInput && (!hub || !parsed.sessionId.startsWith('voice-android-') ||
       parsed.meta?.voice_mode !== 'normal' || parsed.meta.voice_language !== 'en')) {
     fail(res, 403, 'ineligible voice input'); return;
@@ -280,6 +297,8 @@ async function handleConversation(
       fail(res, 409, 'voice turn unavailable'); return;
     }
     parsed.meta.user = call.device.owner;
+    const id = req.headers['x-mentat-turn'];
+    if (typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)) historyId = id;
     // The phone never chooses the model, route, permissions or owner.
     delete parsed.model;
   }
@@ -304,6 +323,7 @@ async function handleConversation(
       stream = await backend.converse({
         sessionId: parsed.sessionId,
         text: parsed.text,
+        ...(historyId && { historyId }),
         ...(parsed.voiceInput && { voiceInput: parsed.voiceInput }),
         signal: abort.signal,
         ...(parsed.meta !== undefined && { meta: parsed.meta }),
@@ -506,6 +526,10 @@ async function handleVoiceToken(
     if (hub && device) {
       hub.devices.bind(sessionId, device, wake !== undefined, context?.driving === true, context?.timeZone);
       tracker.trackSession(sessionId);
+      if (device.owner === 'josh') history({
+        session: sessionId, event: 'session.bound', device: device.id,
+        outcome: wake ? 'wake' : 'manual', ...(typeof wake === 'string' && { claim: wake }),
+      });
     }
     const prestart = (backend as Backend & Partial<VoiceSessionPrestarter>).prestartVoiceSession;
     if (prestart !== undefined) {

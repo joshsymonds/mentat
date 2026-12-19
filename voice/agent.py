@@ -101,8 +101,11 @@ class WorkerCall:
         """Only manually opened Josh calls use his private data and eval files."""
         return self.owner == "josh" and not self.wake
 
-    def post_options(self) -> dict[str, Any]:
-        return {"headers": {"X-Mentat-Worker": self.key}, "allow_redirects": False}
+    def post_options(self, turn_id: str = "") -> dict[str, Any]:
+        headers = {"X-Mentat-Worker": self.key}
+        if turn_id and self.owner == "josh" and os.getenv("MENTAT_HISTORY_SOCKET"):
+            headers["X-Mentat-Turn"] = turn_id
+        return {"headers": headers, "allow_redirects": False}
 
 
 def _registration(body: bytes) -> tuple[str, bool]:
@@ -1312,7 +1315,7 @@ class FrontAgent(Agent):
                 async with http.post(
                     f"{self._mentat_url}/v1/conversation",
                     json=payload,
-                    **(call.post_options() if call else {}),
+                    **(call.post_options(turn_id) if call else {}),
                 ) as response:
                     if response.status != 200:
                         raise TurnError(f"daemon answered HTTP {response.status}")
@@ -1425,7 +1428,7 @@ def stt_secondary_languages(language: str) -> list[str]:
     return [] if language == "en" else [language]
 
 
-def log_turn_metrics(session: AgentSession) -> None:
+def log_turn_metrics(session: AgentSession, diagnostics: _PhoneHistory | None = None) -> None:
     """Log the duration reported by the voice session."""
 
     @session.on("metrics_collected")
@@ -1434,6 +1437,21 @@ def log_turn_metrics(session: AgentSession) -> None:
         duration = getattr(metrics, "session_duration", None)
         if duration is not None:
             logger.info("session duration %.3fs", duration)
+        kind = getattr(metrics, "type", None)
+        if diagnostics is None or kind not in ("stt_metrics", "tts_metrics"):
+            return
+        stt = kind == "stt_metrics"
+        fields = {
+            "duration": "duration_seconds", "acquire_time": "acquire_seconds",
+            "audio_duration": "stt_audio_seconds" if stt else "tts_synthesized_seconds",
+            "characters_count": "tts_characters", "ttfb": "ttfb_seconds",
+            **{k: k for k in ("input_tokens", "output_tokens", "input_audio_tokens",
+                              "cancelled", "streamed", "connection_reused")},
+        }
+        usage = {key: value for attr, key in fields.items()
+                 if type(value := getattr(metrics, attr, None)) in (int, float, bool)}
+        history(diagnostics.session, "stt.usage" if stt else "tts.usage",
+                model=diagnostics.stt_model if stt else diagnostics.tts_model, metrics=usage)
 
 
 def prewarm(proc: agents.JobProcess) -> None:
@@ -1592,7 +1610,6 @@ async def entrypoint(ctx: JobContext) -> None:
     instructions += "\n\n" + context
     ending_policy = EndingPolicy()
 
-    log_turn_metrics(session)
 
     background = BackgroundAudioPlayer()
     await background.start(room=ctx.room, agent_session=session)
@@ -1706,6 +1723,7 @@ async def entrypoint(ctx: JobContext) -> None:
         speech=speech,
     )
     diagnostics = agent._phone_history
+    log_turn_metrics(session, diagnostics)
     if diagnostics is not None:
         session.on("user_input_transcribed", diagnostics.transcribed)
 

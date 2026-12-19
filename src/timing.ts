@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 
 import { isReservedHouseSession } from './house-session.ts';
+import type { TurnHistory } from './turn-history.ts';
 import type { Turn } from './backend.ts';
 
 /** The default clock: monotonic, so offsets never run backwards with wall time. */
@@ -80,6 +81,7 @@ function toolFields(call: ToolCall): Record<string, unknown> {
  */
 export class TurnTiming {
   private readonly now: () => number;
+  history: TurnHistory | undefined;
   private readonly arrival: number;
   private readonly sessionId: string;
   private readonly surface: string;
@@ -111,6 +113,10 @@ export class TurnTiming {
   /** The backend holds a session and the turn slot for this turn. */
   markReady(): void {
     this.readyMs = this.elapsed();
+  }
+
+  markLocal(): void {
+    this.doneMs = this.elapsed();
   }
 
   /** Feeds one raw SDK message, as streamTurn reads it. */

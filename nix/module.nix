@@ -18,6 +18,7 @@
     root = ../voice;
     fileset = lib.fileset.unions [
       ../voice/agent.py
+      ../voice/voice_history.py
       ../voice/house_live.py
       ../voice/house_channel.py
       ../voice/house_responses.py

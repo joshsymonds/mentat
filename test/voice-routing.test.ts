@@ -8,6 +8,7 @@ import { PhoneHub } from '../src/phone-hub.ts';
 import { turnPolicy } from '../src/policy.ts';
 import { createHandler, SessionTracker } from '../src/server.ts';
 import { recallQuestion } from '../src/turn-context.ts';
+import * as history from '../src/voice-history.ts';
 import { routeVoice } from '../src/voice-routing.ts';
 import { createTokenIssuer } from '../src/voicetoken.ts';
 
@@ -30,6 +31,8 @@ afterEach(() => {
 it('routes only current registered speech across HTTP, HA, two phones and the model', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
+  vi.stubEnv('MENTAT_HISTORY_SOCKET', '/nonexistent-test-socket');
+  const recorded = vi.spyOn(history, 'history').mockImplementation(() => undefined);
   vi.stubEnv('HA_MCP_TOKEN', 'fixture');
   const hub = new PhoneHub(enrolled, worker, nullLogger);
   const other = vi.spyOn(hub.devices.bridge('one'), 'dispatch');
@@ -118,6 +121,25 @@ it('routes only current registered speech across HTTP, HA, two phones and the mo
     expect(recall).toHaveBeenLastCalledWith('What time is it in Paris?');
     expect(home).toHaveBeenCalledTimes(7);
     expect(timer).toHaveBeenCalledTimes(1);
+    // Spoofed owner in the request cannot opt a different phone into recording.
+    expect(recorded).not.toHaveBeenCalled();
+    const mine = await post({}, { authorization: 'Bearer ' + '1'.repeat(64) }, 'voice/token');
+    const session = 'voice-' + (await mine.json() as { room: string }).room;
+    for (const [question, route] of [['What time is it?', 'local'], ['Describe Paris', 'model']] as const) {
+      const request = turn(question);
+      const result = await post({ ...request, session_id: session });
+      expect(result.status).toBe(200);
+      await result.text();
+      const ids = { session, turn: request.voice_input.id };
+      expect(recorded).toHaveBeenCalledWith(expect.objectContaining({
+        ...ids, event: 'route.' + route, text: question,
+      }));
+      expect(recorded).toHaveBeenCalledWith(expect.objectContaining({
+        ...ids, event: 'turn.result', outcome: 'done',
+        metrics: expect.objectContaining({ cost_usd: 0, input_tokens: route === 'local' ? 0 : 1 }) as unknown,
+      }));
+    }
+    expect(JSON.stringify(recorded.mock.calls)).not.toMatch(/History|Set a timer for an hour|fixture/);
   } finally {
     await backend.close();
     hub.close();

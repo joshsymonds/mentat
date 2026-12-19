@@ -29,6 +29,7 @@ export interface Turn {
    */
   sessionId: string;
   /** Current utterance from an authenticated worker on a bound call. */
+  historyId?: string;
   voiceInput?: { id: string; question: string };
   /** The user's utterance. */
   text: string;

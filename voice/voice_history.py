@@ -14,6 +14,7 @@ _MAX_LINE = 262144  # Includes the newline.
 _QUEUE_SIZE = 64
 _TIMEOUT = 0.2
 _EVENTS = {
+    "stt.usage", "tts.usage",
     "session.open", "session.close",
     "stt.partial", "stt.final", "stt.timeout", "stt.commit", "stt.ignored",
     "turn.input", "turn.cancel", "turn.error",

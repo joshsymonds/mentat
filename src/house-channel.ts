@@ -98,7 +98,7 @@ export async function serveHouseChannel(
         await Promise.all(pending);
         await backend.closeSession(sessionId);
       }
-      for await (const event of await dispatchHousehold(backend, request, signal)) {
+      for await (const event of await dispatchHousehold(backend, request, signal, id)) {
         if (signal.aborted || stream.destroyed) break;
         if (event.kind === 'done' && event.result.isError) {
           deliver(id, 'error');
