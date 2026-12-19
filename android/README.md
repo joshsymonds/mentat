@@ -24,7 +24,8 @@ phone can trigger it. Mentat does no speaker recognition.
 Wake detection runs locally with a foreground microphone service and a CPU
 wake lock. Expect extra battery use. The detector pauses for calls, music
 and competing recording. The app sends a fresh detection ID, quality score
-and activity and headset flags. Wake audio stays on the phone. Only a winner
+and activity and headset flags. The server can also request a separate
+diagnostic clip for that detection, even if the phone loses. Only a winner
 starts an ordinary Mentat voice session. Speech recognition, conversation
 and synthesis then use the configured upstream services.
 
@@ -44,6 +45,10 @@ previous call. If recovery fails, tap **Mentat listening is paused** or
 reopen **This phone and Hey Google**. A device with notifications disabled
 needs the settings screen. **Stop listening**, changing the endpoint or
 replacing the enrollment key clears the opt-in.
+
+If listening was already enabled before the upgrade, it stays enabled.
+Diagnostic clips use that same listening setting and the server's permission
+for each wake. There is no additional setup.
 
 For a disposable Android 16 emulator check, assemble the debug and
 instrumentation APKs, then run `nix develop .#android --command bash
@@ -72,6 +77,23 @@ claim, network error or unrecognized response leaves the phone silent.
 A verified satellite can proceed only with its own win in enrolled mode.
 A disabled satellite integration or an unrelated assistant cannot participate.
 
+### Wake diagnostics
+
+While listening, the phone keeps a rolling three seconds of microphone audio
+in RAM. A clip ends at the last sample in the read that triggered Hey Google.
+It can include the wake phrase, nearby speech or a false trigger.
+After startup or a break in capture, the clip contains only the available
+history. The listener clears the buffer on capture gaps, resets and stops.
+It never writes clips to disk or logs audio.
+
+The server can request a clip from Josh's phone for a win or a loss.
+It never offers this permission to Justin's phone. Manual calls do not
+produce wake clips. Uploads are automatic and best effort. The phone
+discards a clip if another upload is in progress, and the call never waits
+for a clip. Use **Stop listening** to turn off wake detection and capture.
+
+### Call access
+
 Justin's calls and all hands-free calls use a restricted prompt, everyday
 memory and the originating phone. They omit Josh's private voice context,
 account integrations, memory writes, transcript write-up and resume. For
@@ -92,12 +114,22 @@ patched HA service to a file containing the satellite token. Restart all
 affected services after changing credentials.
 
 Publish only the enrolled loopback listener on port 8487 behind tailnet
-HTTPS. It supports wake claims, token issuance, command streams and results.
-Keep the general API on 8484 private. It trusts local chat and MCP callers.
+HTTPS. It supports wake claims, diagnostic clips, token issuance, command
+streams and results. Keep the general API on 8484 private. It trusts local
+chat and MCP callers.
 The worker resolves each room on that loopback API and authenticates voice
 turns. Use the daemon's HTTP mentat MCP server for call-specific routing.
 Calls have separate routes that expire at close or after one hour.
 Other sessions have no default phone in enrolled mode.
+
+The wake claim JSON is unchanged. Only an HTTP 200 response with the matching
+`id`, boolean `won` and a single `X-Mentat-Wake-Clip` header equal to the
+lowercase claim UUID authorizes a separate `POST /v1/wake/clip`. It uses the
+same HTTPS base and enrolled Bearer token, with `X-Mentat-Wake` set to that
+UUID, `Content-Type: application/octet-stream` and an exact `Content-Length`.
+The body is 1 to 48,000 raw signed little-endian PCM16 mono samples at 16 kHz
+(up to 96,000 bytes). The phone expects HTTP 204 and never follows redirects
+or retries a clip.
 
 The Android build uses the pinned minimal Home Assistant Companion release
 for the native engine. For offline builds, populate the Gradle cache once

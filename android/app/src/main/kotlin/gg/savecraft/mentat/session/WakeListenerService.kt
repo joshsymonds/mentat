@@ -30,6 +30,7 @@ import gg.savecraft.mentat.core.HttpTokenEndpoint
 import gg.savecraft.mentat.core.SessionState
 import gg.savecraft.mentat.core.TokenEndpoint
 import gg.savecraft.mentat.core.WakeClient
+import gg.savecraft.mentat.core.WakeVerdict
 import gg.savecraft.mentat.wake.HeyGoogleDetector
 import java.net.URI
 import java.util.UUID
@@ -139,17 +140,15 @@ open class WakeListenerService : Service() {
                 if (!configured()) throw SecurityException("Wake settings changed")
                 audio.available()
             },
-            detect = { audio.detect(::configured) },
+            detect = { audio.detect(it, ::configured) },
             claim = { id, hit ->
                 runInterruptible(Dispatchers.IO) {
-                    if (configured() && client.claim(id, hit.confidence, hit.active, hit.headset, hit.quality)) {
-                        HttpTokenEndpoint(base, deviceToken = token, wakeId = id)
-                    } else {
-                        null
-                    }
+                    if (configured()) client.claim(id, hit.confidence, hit.active, hit.headset, hit.quality)
+                    else null
                 }
             },
-            converse = ::converse,
+            converse = { id -> converse(id, HttpTokenEndpoint(base, deviceToken = token, wakeId = id)) },
+            configured = ::configured,
         )
         val settingsWatch = serviceScope.launch {
             AppSettings.changes.first { it != revision }
@@ -315,14 +314,14 @@ internal data class WakeDetection(
     val quality: Int? = null,
 )
 
-/** Only claim metadata leaves the detector. A successful claim returns the
- * token endpoint bound to that exact claim and device. */
 internal class WakeListener(
     private val serviceScope: CoroutineScope,
     private val available: () -> Boolean,
-    private val detect: suspend () -> WakeDetection?,
-    private val claim: suspend (String, WakeDetection) -> TokenEndpoint?,
-    private val converse: suspend (String, TokenEndpoint) -> Unit,
+    private val detect: suspend (WakeClip) -> WakeDetection?,
+    private val claim: suspend (String, WakeDetection) -> WakeVerdict?,
+    private val converse: suspend (String) -> Unit,
+    private val configured: () -> Boolean = { true },
+    private val uploads: WakeClipUploads = WakeClipUploads.shared,
 ) {
     private var pendingClaim: Job? = null
 
@@ -335,18 +334,15 @@ internal class WakeListener(
                     delay(1_000)
                     continue
                 }
-                val detection = detect()
-                if (detection == null) {
+                val verdict = detectAndClaim()
+                if (verdict == null) {
                     // Another app took the microphone during detection.
                     delay(1_000)
                     continue
                 }
-                require(detection.confidence in 0f..1f)
-                val id = UUID.randomUUID().toString()
-                val endpoint = requestClaim(id, detection)
                 currentCoroutineContext().ensureActive()
-                if (endpoint != null && available()) {
-                    converse(id, endpoint)
+                if (verdict.won && available()) {
+                    converse(verdict.id)
                 }
                 failures = 0
                 delay(3_000)
@@ -361,7 +357,28 @@ internal class WakeListener(
         }
     }
 
-    private suspend fun requestClaim(id: String, detection: WakeDetection): TokenEndpoint? {
+    private suspend fun detectAndClaim(): WakeVerdict? {
+        // Keep PCM out of the blocking claim, which can outlive this capture.
+        val clip = WakeClip()
+        var transferred = false
+        try {
+            val detection = detect(clip) ?: return null
+            require(detection.confidence in 0f..1f)
+            val id = UUID.randomUUID().toString()
+            val verdict = requestClaim(id, detection) ?: return WakeVerdict(id, false)
+            currentCoroutineContext().ensureActive()
+            verdict.uploadClip?.let { upload ->
+                transferred = uploads.submit(serviceScope, clip) { pcm ->
+                    if (configured()) upload(pcm)
+                }
+            }
+            return verdict
+        } finally {
+            if (!transferred) clip.clear()
+        }
+    }
+
+    private suspend fun requestClaim(id: String, detection: WakeDetection): WakeVerdict? {
         // A blocking HTTP call can outlive coroutine cancellation. Never wait
         // for its socket on manual takeover, nor queue requests behind it.
         val request = serviceScope.async { claim(id, detection) }
@@ -421,7 +438,7 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
         audio.mode == AudioManager.MODE_NORMAL && !audio.isMicrophoneMute &&
             !audio.isMusicActive && audio.activeRecordingConfigurations.size <= (if (recording) 1 else 0)
 
-    suspend fun detect(configured: () -> Boolean): WakeDetection? = withContext(Dispatchers.IO) {
+    suspend fun detect(clip: WakeClip, configured: () -> Boolean): WakeDetection? = withContext(Dispatchers.IO) {
         val model = detector.value
         model.reset()
         currentCoroutineContext().ensureActive()
@@ -441,6 +458,7 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
             val quality = WakeQuality()
             val confidence = readWakeFrames(
+                clip = clip,
                 read = { recorder.read(it, 0, it.size, AudioRecord.READ_NON_BLOCKING) },
                 process = { samples, count ->
                     quality.add(samples, count)
@@ -487,11 +505,13 @@ internal fun isHeadset(type: Int?) = when (type) {
 }
 
 private const val FRAME = 1_280 // up to 80 ms at 16 kHz
+private const val STALL_MILLIS = 2_000L
 
 internal suspend fun readWakeFrames(
     read: (ShortArray) -> Int,
     process: (ShortArray, Int) -> Float?,
     available: () -> Boolean,
+    clip: WakeClip,
     now: () -> Long = SystemClock::elapsedRealtime,
 ): Float? {
     val frame = ShortArray(FRAME)
@@ -508,11 +528,15 @@ internal suspend fun readWakeFrames(
             val count = read(frame)
             check(count in 0..frame.size)
             if (count == 0) {
-                check(time - lastData < 2_000)
+                check(time - lastData < STALL_MILLIS)
                 delay(20)
                 continue
             }
+            // Empty non-blocking reads are normal. Discard history across a stall
+            // even if the first read on resuming already has data.
+            if (time - lastData >= STALL_MILLIS) clip.clear()
             lastData = time
+            clip.add(frame, count)
             process(frame, count)?.let { return if (available()) it else null }
         }
     } finally {
