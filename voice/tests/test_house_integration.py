@@ -104,7 +104,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["clean"])
         return report
 
-    async def ask(self, sat, command, decision=Local.UNHANDLED):
+    async def submit_final(self, sat, command):
         audio = bytes([sat.index + 1]) * 640
         await sat.worker.receive(sat.obs, Mic(sat.key, sat.sequence, sat.sequence * 320, 16000, audio))
         self.assertTrue(await sat.speech._scribe._input_ch.get() == audio)
@@ -117,6 +117,12 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             final = await sat.queue.get()
         self.assertTrue(final == Final(sat.key, sat.sequence, text))
         sat.sequence += 1
+        return final
+
+    async def ask(self, sat, command, decision=Local.UNHANDLED):
+        await self.answer(sat, await self.submit_final(sat, command), decision)
+
+    async def answer(self, sat, final, decision):
         await sat.worker.decision(sat.obs, final, decision)
         if decision is not Local.UNHANDLED:
             return
@@ -224,6 +230,40 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["corrections"], 0)
         self.assertEqual(report["afterLocal"], 1)
         self.assertEqual((report["turns"], report["children"]), (2, [0, 0]))
+        self.assertEqual((report["actions"], report["interrupts"]), ([0], [0]))
+
+    async def test_local_turn_retires_completed_child_before_next_request(self):
+        sat = await self.satellite(0)
+        proc = await self.start(sat)
+        async with asyncio.timeout(15):
+            await self.ask(sat, "hold")
+            await self.ask(sat, "Actually, correction")
+            await self.progress(sat, 640)
+            sat.eligible = True
+            await sat.worker.allow_followup(sat.obs)
+            await self.ask(sat, "set a timer", Local.HANDLED)
+            await self.ask(sat, "Actually, correction, cancel it")
+            await self.progress(sat, 640)
+            await sat.worker.close()
+            report = await self.finish(proc)
+        self.assertEqual(report["children"], [0, 0, 0])
+        self.assertEqual((report["turns"], report["afterLocal"]), (3, 1))
+        self.assertEqual((report["actions"], report["interrupts"]), ([0], [0]))
+
+    async def test_late_local_answer_cannot_close_newer_correction(self):
+        sat = await self.satellite(0)
+        proc = await self.start(sat)
+        async with asyncio.timeout(15):
+            timer = await self.submit_final(sat, "set a timer")
+            await self.ask(sat, "hold")
+            await self.progress(sat, 370)
+            newer = await self.submit_final(sat, "Actually, correction")
+            await sat.worker.decision(sat.obs, timer, Local.HANDLED)
+            await self.answer(sat, newer, Local.UNHANDLED)
+            await self.progress(sat, 640)
+            await sat.worker.close()
+            report = await self.finish(proc)
+        self.assertEqual((report["turns"], report["corrections"]), (2, 1))
         self.assertEqual((report["actions"], report["interrupts"]), ([0], [0]))
 
     async def test_restart_and_teardown_leave_no_cross_session_canaries(self):

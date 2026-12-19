@@ -53,6 +53,7 @@ required = {
     "house_speech": [
         "test_verified_membership_precedes_provider_audio",
         "test_house_stt_and_tts_exclude_phone_context",
+        "test_only_one_exact_superseded_decision_is_ignored",
         "test_overlap_keeps_first_samples_and_rejects_echo",
         "test_room_mutation_and_disconnect_close_only_the_affected_stream",
         "test_synthesis_reports_segment_bounds_and_cancels"],
@@ -68,12 +69,14 @@ required = {
         "test_local_outcomes_never_supply_a_target_or_rewrite_a_named_one",
         "test_onset_before_ha_starts_fences_the_obsolete_local_effect",
         "test_superseded_ha_decision_cannot_erase_a_new_direct_interruption",
-        "test_local_turn_also_clears_completed_history_without_extra_cancellation"],
+        "test_local_turn_resets_completed_child_without_flushing_audio"],
     "house_integration": [
         "test_phone_and_two_satellites_keep_requests_results_and_cancellation_isolated",
         "test_correction_replaces_child_and_allowed_followup_keeps_it",
         "test_real_channel_preserves_interrupted_prompt_and_never_replays_actions",
         "test_real_channel_local_timer_separates_interrupted_action_from_correction",
+        "test_local_turn_retires_completed_child_before_next_request",
+        "test_late_local_answer_cannot_close_newer_correction",
         "test_restart_and_teardown_leave_no_cross_session_canaries",
         "test_worker_is_packaged_but_live_admission_is_disabled"],
     "house_rooms": ["test_unknown_and_house_rooms_never_enter_phone_audio"],

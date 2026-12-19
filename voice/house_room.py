@@ -1,6 +1,7 @@
 """Serialized v1 callbacks for one independently observed room. No listener."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
@@ -46,6 +47,7 @@ class HouseRoom:
         self._closing = None
         self._pending = None
         self._last = -1
+        self._superseded = deque(maxlen=16)
         self._progress = asyncio.Queue(maxsize=64)
         self._response = None
         self._retired = set()
@@ -105,6 +107,8 @@ class HouseRoom:
             if type(final) is not Final or final.utterance <= self._last:
                 raise ValueError("stale final")
             self._last = final.utterance
+            if self._pending:
+                self._superseded.append(self._pending[0])
             self._uncertain()
             future = asyncio.get_running_loop().create_future()
             self._pending = final, future
@@ -113,6 +117,11 @@ class HouseRoom:
 
     async def decision(self, observation: Observation, final: Final, status: Local):
         async with self._checked(observation, final):
+            # Accept one delayed answer only for a final we actually sent.
+            # Unknown, altered and duplicate answers still close the room.
+            if type(final) is Final and final in self._superseded:
+                self._superseded.remove(final)
+                return
             if not self._pending or self._pending[0] != final or self._pending[1].done():
                 raise ValueError("unexpected HA decision")
             _, future = self._pending
@@ -167,6 +176,7 @@ class HouseRoom:
     def _stop(self):
         if not self._closing:
             self._member.close()
+            self._superseded.clear()
             self._uncertain()
             while not self._progress.empty():
                 self._progress.get_nowait()

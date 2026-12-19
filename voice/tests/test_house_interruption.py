@@ -489,7 +489,7 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request(), dict(request="allowed", previous=None))
         self.cancelled()
 
-    async def test_local_turn_also_clears_completed_history_without_extra_cancellation(self):
+    async def test_local_turn_resets_completed_child_without_flushing_audio(self):
         self.daemon.text = "First."
         await self.mic("old story.")
         await until(lambda: len(self.sink.frames) == 2)
@@ -503,14 +503,19 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(self.sink.frames) == 4)
         self.assertIn("A local request intervened", self.daemon.requests[-1].final.text)
         self.assertEqual(self.request(), dict(previous=None, request="continue"))
-        self.cancelled()
+        self.daemon.cancel.assert_awaited_once_with(Cancel(self.key, self.daemon.requests[0].response.response_id))
+        self.synth.cancel.assert_not_awaited()
+        self.assertEqual(self.sink.discards, [])
 
         await self.mic("what was that.")
         await until(lambda: len(self.sink.frames) == 6)
         previous = self.request()["previous"]
         self.assertEqual(previous["prior_request"], "continue")
         self.assertEqual(previous["earlier_turns"], [])
-        self.cancelled(self.daemon.requests[1].response)
+        cancels = [Cancel(self.key, d.response.response_id) for d in self.daemon.requests[:2]]
+        self.assertEqual([call.args[0] for call in self.daemon.cancel.await_args_list], cancels)
+        self.assertEqual(self.sink.discards, cancels[1:])
+        self.synth.cancel.assert_awaited_once_with(cancels[1])
 
     async def test_prepare_only_one_segment_ahead_and_discard_it_on_interruption(self):
         writing = asyncio.Event()
