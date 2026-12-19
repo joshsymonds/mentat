@@ -18,11 +18,13 @@ if __package__:
     from .house_contract import Cancel, Mic, Response, Speaker
     from .house_ports import Onset, Segment
     from .house_responses import Final
+    from .voice_history import history
 else:
     import profiles
     from house_contract import Cancel, Mic, Response, Speaker
     from house_ports import Onset, Segment
     from house_responses import Final
+    from voice_history import history
 
 RATE = 16000
 FRAME_BYTES = 640  # 20 ms
@@ -122,6 +124,7 @@ def pieces(text: str):
 class HouseSpeech:
     def __init__(self, interaction_id: UUID, failed: Callable[[], None]):
         self.id = interaction_id
+        self._session = f"voice-house-v1-{interaction_id}"
         self.profile = profiles.household()
         self.instructions = profiles.household_instructions()
         self._failed = failed
@@ -137,7 +140,9 @@ class HouseSpeech:
         self._near_until = 0.0
         self._capture = b""
         self._sequence = self._samples = 0
+        self._stt_samples = 0
         self._retired = set()
+        self._last_cancel = None
         self._continuation = None
         self._active = self._generation = None
         self._closed = False
@@ -153,6 +158,7 @@ class HouseSpeech:
         if options.speed != 1.0:
             raise ValueError("unsupported household speed")
         self._http = aiohttp.ClientSession()
+        history(self._session, "session.open")
         try:
             recognizer = elevenlabs.STT(
                 api_key=api_key, model=options.stt_model, language_code=options.language,
@@ -173,6 +179,7 @@ class HouseSpeech:
             self._readers = [asyncio.create_task(self._read(s)) for s in (self._vad, self._scribe)]
             return self
         except BaseException:
+            history(self._session, "turn.error", outcome="speech_open")
             await self.close()
             raise
 
@@ -201,13 +208,18 @@ class HouseSpeech:
                 elif stream is self._scribe and event.type in (
                         stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT):
                     text = event.alternatives[0].text
+                    interim = event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+                    settings = self.profile.speech
+                    transcript = dict(text=text, model=settings.stt_model, language=settings.language)
+                    history(self._session, "stt.partial" if interim else "stt.final", **transcript)
                     tokens = words(text)
                     near = now < self._near_until
                     previous, self._partial = self._partial, []
-                    interim = event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
                     if not interim:
                         self._near_until = 0.0
                     if not tokens or (recent and repeats_reply(tokens, self._spoken)):
+                        history(self._session, "stt.ignored", **transcript,
+                                outcome="echo" if tokens else "no_words")
                         continue
                     if interim:
                         # An expanding hypothesis must preserve two words of
@@ -221,16 +233,20 @@ class HouseSpeech:
                                 self._partial = tokens
                         continue
                     if playing and not (near or explicit_correction(tokens)):
+                        history(self._session, "stt.ignored", **transcript, outcome="playback")
                         continue
                     if playing:
                         self.playback_ended()
                     # Final already interrupts the active reply. A separate
                     # Onset here would cancel before the correction is queued.
                     self._events.put_nowait(Final(self.id, number, text))
+                    history(self._session, "turn.input", index=number, text=text)
                     number += 1
             raise ConnectionError("speech stream ended")
         except Exception as error:
             if not self._closed:
+                history(self._session, "turn.error",
+                        outcome="vad_stream" if stream is self._vad else "stt_stream")
                 self._error = error
                 self._failed()
 
@@ -287,31 +303,55 @@ class HouseSpeech:
         if self._echo(pcm):
             pcm = bytes(len(pcm))
         audio = rtc.AudioFrame(pcm, RATE, 1, len(pcm) // 2)
-        for stream in (self._vad, self._scribe):
-            # Pinned LiveKit push_frame uses an unbounded Chan and has no drain.
-            if stream._input_ch.qsize() >= 100:
-                raise BufferError("speech provider fell behind")
-            stream.push_frame(audio)
-
-    async def _segment(self, response, text, sequence, offset):
-        stream = self._tts.synthesize(text, conn_options=NO_RETRY)
-        pcm = bytearray()
         try:
-            async for chunk in stream:
-                frame = chunk.frame
-                if (frame.sample_rate != RATE or frame.num_channels != 1
-                        or len(pcm) + frame.data.nbytes > 2 * RATE * 20):
-                    raise ValueError("invalid or excessive synthesis")
-                pcm.extend(frame.data.cast("B"))
+            for stream in (self._vad, self._scribe):
+                # Pinned LiveKit push_frame uses an unbounded Chan and has no drain.
+                if stream._input_ch.qsize() >= 100:
+                    raise BufferError("speech provider fell behind")
+                stream.push_frame(audio)
+        except Exception:
+            history(self._session, "turn.error", outcome="speech_push")
+            raise
+        self._stt_samples += len(pcm) // 2
+
+    async def _segment(self, response, text, sequence, offset, index):
+        settings = self.profile.speech
+        details = dict(turn=str(response.response_id), index=index, text=text,
+                       model=settings.tts_model, language=settings.language)
+        history(self._session, "tts.input", **details, metrics={"tts_characters": len(text)})
+        started = time.perf_counter()
+        pcm = bytearray()
+        metrics = {}
+        terminal = "tts.error"
+        try:
+            stream = self._tts.synthesize(text, conn_options=NO_RETRY)
+            try:
+                async for chunk in stream:
+                    frame = chunk.frame
+                    if (frame.sample_rate != RATE or frame.num_channels != 1
+                            or len(pcm) + frame.data.nbytes > 2 * RATE * 20):
+                        raise ValueError("invalid or excessive synthesis")
+                    if not pcm and frame.data.nbytes:
+                        metrics["tts_first_audio_ms"] = round((time.perf_counter() - started) * 1000)
+                    pcm.extend(frame.data.cast("B"))
+            finally:
+                await bounded_close(stream.aclose())
+            if not pcm:
+                raise ValueError("empty synthesis")
+            segment = Segment(text, tuple(
+                Speaker(self.id, sequence + i, offset + start // 2, RATE,
+                        bytes(pcm[start:start + FRAME_BYTES]), response.response_id)
+                for i, start in enumerate(range(0, len(pcm), FRAME_BYTES))
+            ))
+            terminal = "tts.done"
+            return segment
+        except asyncio.CancelledError:
+            terminal = "tts.interrupted"
+            raise
         finally:
-            await bounded_close(stream.aclose())
-        if not pcm:
-            raise ValueError("empty synthesis")
-        return Segment(text, tuple(
-            Speaker(self.id, sequence + i, offset + start // 2, RATE,
-                    bytes(pcm[start:start + FRAME_BYTES]), response.response_id)
-            for i, start in enumerate(range(0, len(pcm), FRAME_BYTES))
-        ))
+            metrics["tts_synthesized_seconds"] = len(pcm) / (2 * RATE)
+            metrics["tts_latency_ms"] = round((time.perf_counter() - started) * 1000)
+            history(self._session, terminal, **details, metrics=metrics)
 
     async def synthesize(self, response: Response, text: str, *, continuing=False) -> AsyncIterator[Segment]:
         self._check(response)
@@ -319,11 +359,11 @@ class HouseSpeech:
             raise ValueError("invalid or overlapping generation")
         if not text.strip():
             raise ValueError("missing synthesis text")
-        sequence = offset = 0
+        sequence = offset = index = 0
         if self._continuation:
-            previous, seq, samples = self._continuation
+            previous, seq, samples, count = self._continuation
             if previous == response and continuing:
-                sequence, offset = seq, samples
+                sequence, offset, index = seq, samples, count
             else:
                 self._retired.add(previous.response_id)
                 if previous == response:
@@ -334,7 +374,8 @@ class HouseSpeech:
             for piece in pieces(text):
                 if self._closed or response.response_id in self._retired:
                     break
-                self._generation = asyncio.create_task(self._segment(response, piece, sequence, offset))
+                self._generation = asyncio.create_task(
+                    self._segment(response, piece, sequence, offset, index))
                 try:
                     segment = await self._generation
                 except asyncio.CancelledError:
@@ -351,9 +392,10 @@ class HouseSpeech:
                 self._next_segment = (response.response_id, sequence, words(segment.text))
                 sequence += len(segment.frames)
                 offset += sum(len(f.pcm_s16le) // 2 for f in segment.frames)
+                index += 1
                 yield segment
             if continuing and response.response_id not in self._retired:
-                self._continuation = response, sequence, offset
+                self._continuation = response, sequence, offset, index
         except Exception:
             self._failed()
             raise
@@ -367,6 +409,10 @@ class HouseSpeech:
         self._check(event)
         if type(event) is not Cancel:
             raise ValueError("expected response cancellation")
+        # A satellite cancellation can reach both the room and the controller.
+        if self._last_cancel != event.response_id:
+            history(self._session, "turn.cancel", turn=str(event.response_id))
+            self._last_cancel = event.response_id
         self._retired.add(event.response_id)
         if self._playing == event.response_id:
             self.playback_ended()
@@ -395,4 +441,9 @@ class HouseSpeech:
         while not self._events.empty():
             self._events.get_nowait()
         self._events.put_nowait(None)
-        await bounded_close(*tasks, self._http.close(), *(r.aclose() for r in self._resources))
+        try:
+            await bounded_close(*tasks, self._http.close(), *(r.aclose() for r in self._resources))
+        finally:
+            # Scribe is continuous. Count submitted audio once, including silence
+            # and speech that never produced a final.
+            history(self._session, "session.close", metrics={"stt_audio_seconds": self._stt_samples / RATE})
