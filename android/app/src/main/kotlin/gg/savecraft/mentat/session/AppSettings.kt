@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 class AppSettings(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
     private val enrollment = context.noBackupFilesDir.toPath().resolve("device-enrollment")
+    // A fresh install or a restored backup must never inherit microphone consent.
+    private val wake = enrollment.resolveSibling("wake-enabled")
     private val pending = enrollment.resolveSibling("device-enrollment.new")
 
     val tokenEndpointUrl: String
@@ -48,6 +50,20 @@ class AppSettings(context: Context) {
             }
         }
 
+    val listeningEnabled: Boolean
+        get() = synchronized(lock) { Files.isRegularFile(wake) && deviceToken != null }
+
+    fun setListeningEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            if (enabled) {
+                check(deviceToken != null)
+                if (!Files.exists(wake)) Files.createFile(wake)
+            } else {
+                Files.deleteIfExists(wake)
+            }
+        }
+    }
+
     fun saveDeviceToken(value: String) {
         synchronized(lock) {
             if (value.isBlank()) {
@@ -55,6 +71,7 @@ class AppSettings(context: Context) {
             } else {
                 val baseUrl = tokenEndpointUrl
                 requireEnrollment(baseUrl, value)
+                setListeningEnabled(false)
                 try {
                     DataOutputStream(Files.newOutputStream(pending)).use { output ->
                         output.writeUTF(baseUrl)
@@ -86,6 +103,7 @@ class AppSettings(context: Context) {
     }
 
     private fun clearEnrollment() {
+        setListeningEnabled(false)
         Files.deleteIfExists(pending)
         Files.deleteIfExists(enrollment)
     }

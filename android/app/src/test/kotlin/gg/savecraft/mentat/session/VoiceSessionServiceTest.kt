@@ -886,6 +886,7 @@ class WakeListenerServiceTest {
     @Before
     fun setup() {
         application = ApplicationProvider.getApplicationContext()
+        AppSettings(application).saveDeviceToken("a".repeat(64))
         Shadows.shadowOf(application).grantPermissions(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
     }
 

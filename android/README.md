@@ -12,9 +12,11 @@ phone can trigger it. Mentat does no speaker recognition.
    storage excluded from backup. A changed endpoint clears enrollment.
    The key is checked by the server on requests. Saving it is a local action.
 3. Turn off Google's own Hey Google listener on both phones. It cannot join
-   Mentat's election. Choose **Start listening**, allow the microphone and
-   notifications, and leave the notification visible. Restart listening here
-   after a reboot or if Android stops the service.
+   Mentat's election. Choose **Set Mentat as assistant** and accept the
+   Android prompt. If Mentat already appears in the system picker but the
+   app still offers this button, select **None** and then **Mentat** again.
+   Choose **Start listening**, allow microphone access and notifications,
+   and leave the notification visible.
 4. Say “Hey Google” and wait for the chime before speaking your request.
    Use **End session** to return to wake detection or **Stop listening** to
    end both. Manual Assist takes the microphone first.
@@ -25,6 +27,28 @@ and competing recording. The app sends a fresh detection ID, quality score
 and activity and headset flags. Wake audio stays on the phone. Only a winner
 starts an ordinary Mentat voice session. Speech recognition, conversation
 and synthesis then use the configured upstream services.
+
+## Assistant and recovery
+
+Android binds the selected voice interaction service. A system assist
+gesture opens the existing conversation screen on an unlocked phone.
+The service disables screen content and screenshot requests. Mentat
+does not provide system dictation.
+
+Listening is a separate opt-in stored alongside the local enrollment
+outside backups. The first upgrade from an app without this preference
+requires one explicit **Start listening**. After an update, reboot or
+process loss, the selected assistant checks enrollment and permissions
+when Android reconnects. Recovery starts a fresh wake detector, never a
+previous call. If recovery fails, tap **Mentat listening is paused** or
+reopen **This phone and Hey Google**. A device with notifications disabled
+needs the settings screen. **Stop listening**, changing the endpoint or
+replacing the enrollment key clears the opt-in.
+
+For a disposable Android 16 emulator check, assemble the debug and
+instrumentation APKs, then run `nix develop .#android --command bash
+android/scripts/assistant-check.sh` from the repository root. It uses
+a fresh emulator, no host audio and a synthetic loopback enrollment.
 
 ## Election and privacy
 

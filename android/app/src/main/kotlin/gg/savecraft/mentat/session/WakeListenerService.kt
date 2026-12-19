@@ -24,6 +24,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import gg.savecraft.mentat.MentatAssistant
 import gg.savecraft.mentat.core.CallContext
 import gg.savecraft.mentat.core.HttpTokenEndpoint
 import gg.savecraft.mentat.core.SessionState
@@ -64,8 +65,19 @@ open class WakeListenerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            START -> if (listener == null) begin()
-            STOP -> shutdown()
+            START, RESTORE -> {
+                // Re-check at delivery. Stop, enrollment changes or a role switch
+                // can happen between scheduling recovery and receiving it.
+                if (listener == null && AppSettings(this).listeningEnabled &&
+                    (intent.action == START || MentatAssistant.selected(this))) begin()
+            }
+            STOP -> {
+                try {
+                    disable(this)
+                } finally {
+                    shutdown()
+                }
+            }
             END -> if (conversationId == intent.identifier) conversation?.cancel()
         }
         // A stale action must never start listening or leave an idle service.
@@ -82,15 +94,16 @@ open class WakeListenerService : Service() {
                     enableVibration(false)
                 },
             )
-            check(manager.areNotificationsEnabled())
             val channel = checkNotNull(manager.getNotificationChannel(CHANNEL))
             check(channel.importance != NotificationManager.IMPORTANCE_NONE)
-            check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            check(permitted(this))
             showNotification()
         } catch (_: Exception) {
             Log.w(TAG, "Wake listening requires a microphone and visible foreground controls")
+            WakeRecovery.offer(this)
             return
         }
+        WakeRecovery.cancel(this)
         mutableRunning.value = true
         listener = serviceScope.launch {
             try {
@@ -102,7 +115,10 @@ open class WakeListenerService : Service() {
             } catch (_: Exception) {
                 Log.w(TAG, "Unable to continue wake listening")
             } finally {
-                if (isActive) shutdown()
+                if (isActive) {
+                    shutdown()
+                    WakeRecovery.offer(this@WakeListenerService)
+                }
             }
         }
     }
@@ -226,26 +242,60 @@ open class WakeListenerService : Service() {
         private const val TAG = "MentatWake"
         private const val CHANNEL = "wake-listener"
         private const val NOTIFICATION_ID = 3
+        private const val RESTORE = "gg.savecraft.mentat.wake.RESTORE"
         private const val START = "gg.savecraft.mentat.wake.START"
         private const val STOP = "gg.savecraft.mentat.wake.STOP"
         private const val END = "gg.savecraft.mentat.wake.END"
         private val mutableRunning = MutableStateFlow(false)
         val running: StateFlow<Boolean> = mutableRunning.asStateFlow()
 
-        /** Called only by the foreground settings toggle. Never restore on boot. */
-        fun start(context: Context) {
+        /** Opt in only from the visible settings screen. */
+        fun start(context: Context): Boolean {
             var owner = context
             while (owner is ContextWrapper && owner !is LifecycleOwner) owner = owner.baseContext
-            if (owner !is LifecycleOwner || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+            if (owner !is LifecycleOwner || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+            if (context.getSystemService(KeyguardManager::class.java).isDeviceLocked || !permitted(context)) return false
+            val settings = AppSettings(context)
+            if (settings.deviceToken == null) return false
+            settings.setListeningEnabled(true)
+            return request(context, START)
+        }
+
+        /** The OS rebinds its selected assistant after updates, boot and process loss. */
+        internal fun restore(context: Context) {
+            if (!MentatAssistant.selected(context) || running.value || !AppSettings(context).listeningEnabled) return
+            if (!permitted(context) || !request(context, RESTORE)) WakeRecovery.offer(context)
+        }
+
+        private fun permitted(context: Context) =
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED &&
+                context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+        private fun request(context: Context, action: String): Boolean = try {
+            context.startForegroundService(Intent(context, WakeListenerService::class.java).setAction(action)) != null
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Unable to start wake listening")
+            false
+        }
+
+        private fun disable(context: Context) {
             try {
-                context.startForegroundService(Intent(context, WakeListenerService::class.java).setAction(START))
-            } catch (_: RuntimeException) {
-                Log.w(TAG, "Unable to start wake listening from settings")
+                AppSettings(context).setListeningEnabled(false)
+            } finally {
+                WakeRecovery.cancel(context)
             }
         }
 
         fun stop(context: Context) {
+            try {
+                disable(context)
+            } finally {
+                suspendListening(context)
+            }
+        }
+
+        internal fun suspendListening(context: Context) {
             context.stopService(Intent(context, WakeListenerService::class.java))
         }
     }

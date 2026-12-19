@@ -2,9 +2,11 @@ package gg.savecraft.mentat
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,6 +24,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,9 +37,43 @@ import androidx.compose.ui.unit.dp
 import gg.savecraft.mentat.session.AppSettings
 import gg.savecraft.mentat.session.PhoneCommandService
 import gg.savecraft.mentat.session.WakeListenerService
+import gg.savecraft.mentat.session.WakeRecovery
 
-/** Only opened by our own settings button after ending the current call. */
+/** Private settings screen, also reachable through the recovery notification. */
 class DeviceSetupActivity : ComponentActivity() {
+    private var selected by mutableStateOf(false)
+    private var enabled by mutableStateOf(false)
+    private val assistantRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        selected = MentatAssistant.selected(this)
+        if (selected) status = ""
+    }
+
+    private fun chooseAssistant() {
+        val roles = getSystemService(RoleManager::class.java)
+        try {
+            // An upgrade may retain an activity-only role. Android needs a
+            // fresh selection in that case, even though the package matches.
+            if (roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !roles.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
+                assistantRequest.launch(roles.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
+            } else {
+                status = "Select Mentat again in Digital assistant app. If already selected, choose None first."
+                assistantRequest.launch(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+            }
+        } catch (_: RuntimeException) {
+            status = "Choose Mentat under Settings → Apps → Default apps → Digital assistant app."
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        selected = MentatAssistant.selected(this)
+        enabled = AppSettings(this).listeningEnabled
+        if (intent.action == WakeRecovery.RESUME) {
+            intent.action = null
+            if (enabled && !WakeListenerService.running.value) startListener()
+        }
+    }
+
     private var status by mutableStateOf("")
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (it.values.all { granted -> granted }) startListener()
@@ -49,8 +86,9 @@ class DeviceSetupActivity : ComponentActivity() {
             return
         }
         try {
-            WakeListenerService.start(this)
-            status = ""
+            val started = WakeListenerService.start(this)
+            enabled = AppSettings(this).listeningEnabled
+            status = if (started) "" else "Check microphone and notification permissions, then try again."
         } catch (_: Exception) {
             status = "Could not start listening. Check microphone permissions."
         }
@@ -62,6 +100,8 @@ class DeviceSetupActivity : ComponentActivity() {
         val settings = AppSettings(this)
         setContent {
             val listening by WakeListenerService.running.collectAsState()
+            // Stop can also come from the foreground notification while this screen is open.
+            LaunchedEffect(listening) { enabled = settings.listeningEnabled }
             var enrolled by remember { mutableStateOf(settings.deviceToken != null) }
             // Never display an existing key or persist the field in savedInstanceState.
             var key by remember { mutableStateOf("") }
@@ -99,23 +139,39 @@ class DeviceSetupActivity : ComponentActivity() {
                                 },
                             ) { Text("Save device key") }
                         } else {
+                            Text("Digital assistant", style = MaterialTheme.typography.titleLarge)
+                            if (selected) {
+                                Text("Mentat is your Android assistant.")
+                            } else {
+                                Button(onClick = ::chooseAssistant) { Text("Set Mentat as assistant") }
+                            }
                             Text("Hey Google", style = MaterialTheme.typography.titleLarge)
                             Text("Wake detection runs on this phone and uses extra battery. Turn off Google's own Hey Google listener to avoid a second response. Wait for Mentat’s cue before speaking.")
-                            Text("When enabled, the microphone stays active until you stop listening or Android stops the service. Start it here again after a reboot.")
+                            Text("As your Android assistant, Mentat can resume listening after updates and restarts. Stop listening turns this off.")
+                            if (!listening && enabled) {
+                                Text("Listening is paused.")
+                                TextButton(onClick = {
+                                    WakeListenerService.stop(this@DeviceSetupActivity)
+                                    enabled = false
+                                    status = ""
+                                }) { Text("Stop listening") }
+                            }
                             Button(onClick = {
                                 if (listening) {
                                     WakeListenerService.stop(this@DeviceSetupActivity)
+                                    enabled = false
                                     status = ""
                                 } else {
                                     val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
                                         .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
                                     if (needed.isEmpty()) startListener() else permissions.launch(needed.toTypedArray())
                                 }
-                            }) { Text(if (listening) "Stop listening" else "Start listening") }
+                            }) { Text(if (listening) "Stop listening" else if (enabled) "Resume listening" else "Start listening") }
                             TextButton(onClick = {
                                 WakeListenerService.stop(this@DeviceSetupActivity)
                                 try {
                                     settings.saveDeviceToken("")
+                                    enabled = false
                                     enrolled = false
                                     status = "Device key removed."
                                 } catch (_: Exception) {
