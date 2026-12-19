@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +15,7 @@ import {
   type QueryFn,
 } from '../src/claudecode.ts';
 import { nullLogger, type Logger } from '../src/log.ts';
+import { MemoryStore } from '../src/memory.ts';
 import { householdDenial, turnPolicy, type PolicyFn, type TurnContext } from '../src/policy.ts';
 
 // Minimal valid message shapes for orchestration tests (serialization,
@@ -1847,7 +1848,7 @@ describe('idle memory write-up fork', () => {
     });
     expect(calls[1]?.options.env).toEqual(calls[0]?.options.env);
     expect(calls[1]?.inputs).toHaveLength(1);
-    expect(JSON.stringify(calls[1]?.inputs[0]?.message.content)).toContain('Synthetic forgotten fact.');
+    expect(JSON.stringify(calls[1]?.inputs[0]?.message.content)).not.toContain('Synthetic forgotten fact.');
     expect(visible.some((event) => event.kind === 'textDelta' && event.text.includes('private reply'))).toBe(false);
     const forkCanUseTool = calls[1]?.options.canUseTool;
     if (forkCanUseTool === undefined) throw new Error('write-up policy not wired');
@@ -2212,6 +2213,77 @@ describe('home-assistant writeup from answered turns', () => {
       tombstones: vi.fn<() => Promise<string>>().mockResolvedValue(''),
     };
   }
+
+  it.each(['home-assistant', 'signal'])('checks corrections made during a %s write-up in both permission paths', async (surface) => {
+    const dir = mkdtempSync(join(tmpdir(), 'mentat-writeup-correction-'));
+    const memory = new MemoryStore({ dir, logger: nullLogger });
+    const mentat = { type: 'http' as const, url: 'http://127.0.0.1:9000/mcp', headers: { 'x-example': 'keep' } };
+    const other = { type: 'http' as const, url: 'http://127.0.0.1:9001/mcp' };
+    let started: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { fn, queries } = recordingQueries(async (index) => {
+      if (index === 1) {
+        started?.();
+        await gate;
+      }
+      return [resultMsg('synthetic-cli-uuid', 'synthetic reply')];
+    });
+    const backend = new ClaudeCode(makeConfig({ queryFn: fn, memory, mcpServers: { mentat, other } }));
+    let closing: Promise<void> | undefined;
+    try {
+      const record = {
+        id: 'studio', tier: 'everyday' as const, source: 'josh' as const,
+        header: { name: 'Studio', aliases: ['Loft'], group: 'places', summary: 'Painting classes' },
+        facts: ['Lessons on Sundays.'],
+      };
+      const first = await memory.save(record);
+      await collect(await backend.converse({ sessionId: 'lesson', text: 'synthetic utterance', meta: { surface } }));
+      closing = backend.closeSession('lesson', { writeUp: true });
+      await ready;
+      const options = queries[1]?.options;
+      const canUse = options?.canUseTool;
+      const hook = options?.hooks?.PreToolUse?.at(-1)?.hooks[0];
+      if (canUse === undefined || hook === undefined) throw new Error('missing permission path');
+      expect(queries[0]?.options.mcpServers?.mentat).toEqual({
+        ...mentat, headers: { 'x-example': 'keep' },
+      });
+      expect(options?.mcpServers).toMatchObject({
+        mentat: { ...mentat, headers: { 'x-example': 'keep', 'x-mentat-write-up': '1' } },
+      });
+      expect(options?.mcpServers?.other).toEqual(other);
+      const tool = 'mcp__mentat__memory_save';
+      const context = { signal: new AbortController().signal, toolUseID: 'proposal' };
+      const check = async (input: Record<string, unknown>, behavior: 'allow' | 'deny') => {
+        await expect(canUse(tool, input, context)).resolves.toMatchObject({ behavior });
+        const result = await hook({
+          hook_event_name: 'PreToolUse', session_id: 'lesson', transcript_path: '/fixture/lesson.jsonl',
+          cwd: '/fixture', tool_name: tool, tool_input: input, tool_use_id: context.toolUseID,
+        }, context.toolUseID, context);
+        if (behavior === 'allow') expect(result).toEqual({});
+        else expect(result).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+      };
+      const { header, ...body } = record;
+      const proposal = { ...body, ...header, revision: first.revision };
+      await check(proposal, 'allow');
+      const latest = await memory.save({ ...record, revision: first.revision, facts: ['Lessons on Fridays.'] });
+      await check({ ...proposal, revision: latest.revision }, 'deny');
+      await check({ ...proposal, revision: latest.revision, facts: ['Weekend art class.'] }, 'deny');
+      const otherInput = { id: 'park', name: 'Park', aliases: [], summary: 'Trails', facts: [] };
+      await check(otherInput, 'allow');
+      await memory.forget(record.id, record.tier, 'Lessons on Fridays.');
+      await check({ ...otherInput, summary: 'Nearby: Lessons on Fridays.' }, 'deny');
+      const unavailable = vi.spyOn(memory, 'tombstones').mockRejectedValue(new Error('read failed'));
+      await check(otherInput, 'deny');
+      unavailable.mockRestore();
+      await check(otherInput, 'allow');
+    } finally {
+      release?.();
+      await closing;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('writeup: a home-assistant session with an answered and a silent turn writes up the answered text, without resuming or forking', async () => {
     const { fn, queries } = recordingQueries((queryIndex, turnIndex) => Promise.resolve(

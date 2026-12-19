@@ -218,7 +218,8 @@ describe('POST /mcp', () => {
       name: 'memory_save',
       arguments: {
         id: 'project-notes', tier: 'everyday', name: 'Synthetic Project', aliases: [], group: 'projects',
-        summary: 'Updated synthetic project details.', facts: ['Updated synthetic fact.'], source: 'inferred', revision: firstRevision,
+        summary: 'Updated synthetic project details.', facts: ['Updated synthetic fact.', 'cobalt',
+          'Power: 5 mW', '[2025-01-01, third-party] Power: 5 MW'], source: 'inferred', revision: firstRevision,
       },
     });
     const nextRevision = textContent(update);
@@ -250,6 +251,45 @@ describe('POST /mcp', () => {
     expect(textContent(forgotFact)).toContain('Forgot fact');
     const afterFactForget = textContent(await client.callTool({ name: 'memory_read', arguments: { id: 'project-notes' } }));
     expect(afterFactForget).not.toContain('Updated synthetic fact.');
+    for (const fact of ['cobalt', 'Power: 5 mW']) {
+      const result = await client.callTool({
+        name: 'memory_forget', arguments: { id: 'project-notes', tier: 'everyday', fact },
+      });
+      expect(result.isError).not.toBe(true);
+    }
+    const current = await memory.read('project-notes');
+    const restore = {
+      id: 'project-notes', tier: 'everyday', name: 'Synthetic Project', aliases: [], group: 'projects',
+      summary: '-', facts: ['Updated synthetic fact.'], source: 'josh', revision: current.revision,
+    };
+    const worker = new Client({ name: 'synthetic-worker', version: '1.0.0' });
+    const marked = new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+      requestInit: { headers: { 'x-mentat-write-up': '1' } },
+    });
+    await worker.connect(marked as Transport);
+    try {
+      // Claiming owner provenance or passing a model-controlled origin cannot
+      // turn this transport into an explicit owner edit.
+      const denied = await worker.callTool({ name: 'memory_save', arguments: { ...restore, origin: 'explicit' } });
+      expect(denied.isError).toBe(true);
+      expect(textContent(denied)).toContain('explicit edit');
+      expect(await memory.read('project-notes')).toEqual(current);
+      const index = await memory.index();
+      const viaId = await worker.callTool({ name: 'memory_save', arguments: {
+        id: 'cobalt', tier: 'everyday', name: 'New project', aliases: [], group: 'projects',
+        summary: 'Unrelated project', facts: ['Assigned recently.'], source: 'inferred',
+      } });
+      expect(viaId.isError).toBe(true);
+      expect(textContent(viaId)).toContain('explicit edit');
+      expect(await memory.index()).toBe(index);
+      expect(current.text).toContain('[2025-01-01, third-party] Power: 5 MW');
+      expect(current.text).not.toContain('Power: 5 mW');
+      const explicit = await client.callTool({ name: 'memory_save', arguments: restore });
+      expect(explicit.isError).not.toBe(true);
+      expect((await memory.read('project-notes')).text).toContain('Updated synthetic fact.');
+    } finally {
+      await worker.close();
+    }
     const forgotRecord = await client.callTool({ name: 'memory_forget', arguments: { id: 'project-notes', tier: 'everyday' } });
     expect(forgotRecord.isError).not.toBe(true);
     expect(textContent(forgotRecord)).toContain('Forgot memory record');
