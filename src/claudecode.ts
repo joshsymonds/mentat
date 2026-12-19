@@ -14,6 +14,7 @@ import { z } from 'zod';
 
 import { AtCapacityError, type Backend, type Effort, type Event, type Turn } from './backend.ts';
 import { renderPrompt } from './config.ts';
+import { personalRequest, TopicBookmark, topicDispatch, TOPIC_PROMPT, type TopicRequest, type TopicResponse } from './continuity.ts';
 import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import { houseDispatch, housePrestart, houseTurn, type HouseAdmission, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
@@ -108,6 +109,8 @@ export interface ClaudeCodeConfig {
   memory?: { index(): Promise<string>; tombstones?(): Promise<string>; recall?(question: string): Promise<string> };
   /** Configured memory directory, retained for startup composition. */
   memoryDir?: string;
+  /** Enable only the in-process, independently verified personal topic adapter. */
+  topicHandoff?: boolean;
   /** Explicit MCP server map; nothing else is reachable (strictMcpConfig). */
   mcpServers?: Options['mcpServers'];
   /** Per-voice-session gateway and caller key loaded from its configured file. */
@@ -667,6 +670,8 @@ function makeRecorder(
 interface Session {
   // Set by token issuance, never from conversation metadata alone.
   personalVoice?: boolean;
+  /** A single-use, tool-free child. Never joined, recorded, resumed or written up. */
+  topic: boolean;
   /** Only a consistency check. Permission context always comes from the current turn. */
   houseIdentity?: string;
   queue: AsyncQueue<SDKUserMessage>;
@@ -800,6 +805,8 @@ export class ClaudeCode implements Backend {
   private readonly sessions = new Map<string, Session>();
   private readonly starting = new Map<string, Promise<Session>>();
   private readonly closing = new Set<string>();
+  private readonly bookmark = new TopicBookmark();
+  private continuation?: { turn: Turn; ticket: symbol; cancel: AbortController };
   /**
    * sessionId→CLI-UUID for every session this backend has started. It
    * outlives the live Session entries (and a daemon restart, when statePath
@@ -830,6 +837,64 @@ export class ClaudeCode implements Backend {
       throw new Error('claudecode: reserved household session');
     }
     return this.runTurn(turn);
+  }
+
+  /** No HTTP or Backend entry point. A bookmark/clear is a final local
+   * control, never a model turn. Only an explicit continuation gets a stream. */
+  [topicDispatch](input: TopicRequest, signal?: AbortSignal): TopicResponse {
+    if (this.config.topicHandoff !== true) throw new Error('Topic handoff disabled');
+    const request = personalRequest(input);
+    signal?.throwIfAborted();
+    switch (request.action) {
+      case 'bookmark':
+        this.bookmark.save(request.sessionId, request.topic);
+        return { kind: 'bookmarked' };
+      case 'clear':
+        this.clearTopicBookmark();
+        return { kind: 'cleared' };
+      case 'continue': {
+        const ticket = this.bookmark.ticketFor(request.sessionId);
+        if (ticket === undefined) return { kind: 'unavailable' };
+        return { kind: 'continuation', events: this.continueTopic(request, ticket, signal) };
+      }
+    }
+  }
+
+  /** Also invalidate pending reads on an out-of-band owner forget. */
+  clearTopicBookmark(): void {
+    this.bookmark.clear();
+    this.continuation?.cancel.abort();
+  }
+
+  private async *continueTopic(
+    request: Extract<TopicRequest, { action: 'continue' }>,
+    ticket: symbol,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Event> {
+    const { sessionId, question, surface, user, voice_mode } = request;
+    signal?.throwIfAborted();
+    if (this.continuation || this.sessions.has(sessionId) || this.starting.has(sessionId) ||
+        this.resumable.has(sessionId) || this.closing.has(sessionId) ||
+        this.bookmark.ticketFor(sessionId) !== ticket) {
+      throw new Error('Topic continuation requires an available bookmark and a fresh session');
+    }
+    const cancel = new AbortController();
+    const turn: Turn = {
+      sessionId, text: question, meta: { surface, user, voice_mode },
+      signal: signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal,
+    };
+    // Reserve before the first await, including against a racing public
+    // conversation or phone prestart with the same caller-chosen ID.
+    this.continuation = { turn, ticket, cancel };
+    try {
+      const timing = new TurnTiming(this.now, turn);
+      const { session, release } = await this.startTurn(turn, timing);
+      yield* this.streamTurn(turn, session, release, false, timing);
+    } finally {
+      const child = this.sessions.get(sessionId);
+      if (child?.topic) this.dropSession(sessionId, child, true);
+      delete this.continuation;
+    }
   }
 
   /** Start only the child bound to this private channel. No queued prompt or turn authority. */
@@ -962,6 +1027,17 @@ export class ClaudeCode implements Backend {
     turn.signal?.throwIfAborted();
     const session = await this.sessionFor(turn, timing);
     turn.signal?.throwIfAborted();
+    if (session.topic) {
+      // Exclusive one-turn reservation. No ordinary recall, room, permission
+      // context or transcript ever enters this child. Consume before dispatch,
+      // even if the response is interrupted or the child dies silently.
+      const active = this.continuation;
+      if (session.dead || active?.turn !== turn) throw new Error('Topic continuation closed');
+      const topic = this.bookmark.take(active.ticket);
+      session.queue.push(userMessage(`Topic label: ${JSON.stringify(topic)}\nCurrent question: ${turn.text}`));
+      timing.markReady();
+      return { session, release: () => undefined };
+    }
     const release = await session.mutex.acquire();
     if (turn.signal?.aborted) {
       release();
@@ -1034,7 +1110,7 @@ export class ClaudeCode implements Backend {
       while (!sawDone) {
         pending = session.iterator.next();
         const next = await Promise.race([pending, aborted]);
-        if (next === ABORTED) {
+        if (next === ABORTED || (session.topic && turn.signal?.aborted)) {
           return; // finally interrupts the turn, draining from `pending`
         }
         pending = null;
@@ -1046,7 +1122,7 @@ export class ClaudeCode implements Backend {
           // An empty stream can mean the child died between turns, but it
           // may already have acted on the prompt. Only ordinary sessions
           // retry once with resume. Household dispatches must never replay.
-          if (messagesRead === 0 && !retried && !isReservedHouseSession(sessionId)) {
+          if (messagesRead === 0 && !retried && !session.topic && !isReservedHouseSession(sessionId)) {
             this.logger.warn('claudecode: child died between turns, respawning', {
               session_id: sessionId,
             });
@@ -1067,7 +1143,7 @@ export class ClaudeCode implements Backend {
             sawDone = true;
             session.completedTurns += 1;
             session.lastResult = { sessionId: event.result.sessionId };
-            this.recordResume(sessionId, event.result.sessionId);
+            if (!session.topic) this.recordResume(sessionId, event.result.sessionId);
             if (!isReservedHouseSession(sessionId) && turn.meta?.surface === HOUSEHOLD_SURFACE) {
               session.householdTurns.push({ user: turn.text, reply: event.result.text });
             }
@@ -1088,10 +1164,13 @@ export class ClaudeCode implements Backend {
   private translateAndLog(sessionId: string, session: Session, message: unknown): Event[] {
     const events = session.translator.translate(message);
     for (const event of events) {
+      if (event.kind === 'toolResult' && !event.isError && event.tool === 'mcp__mentat__memory_forget') {
+        this.clearTopicBookmark();
+      }
       if (event.kind === 'unknown') {
         this.logger.error('claudecode: unknown SDK message', {
           session_id: sessionId,
-          raw: isReservedHouseSession(sessionId) ? '[redacted]' : JSON.stringify(event.raw).slice(0, 2000),
+          raw: session.topic || isReservedHouseSession(sessionId) ? '[redacted]' : JSON.stringify(event.raw).slice(0, 2000),
         });
       }
     }
@@ -1136,7 +1215,7 @@ export class ClaudeCode implements Backend {
     } catch (error) {
       this.logger.warn('claudecode: turn abandoned, session dropped for respawn', {
         session_id: sessionId,
-        error: isReservedHouseSession(sessionId) ? '[redacted]' : String(error),
+        error: session.topic || isReservedHouseSession(sessionId) ? '[redacted]' : String(error),
       });
     }
     this.dropSession(sessionId, session);
@@ -1326,6 +1405,7 @@ export class ClaudeCode implements Backend {
   }
 
   async closeSession(sessionId: string, options?: { writeUp?: boolean }): Promise<void> {
+    if (this.continuation?.turn.sessionId === sessionId) this.continuation.cancel.abort();
     this.closing.add(sessionId);
     try {
       await this.starting.get(sessionId)?.catch(() => undefined);
@@ -1333,7 +1413,7 @@ export class ClaudeCode implements Backend {
       if (session !== undefined) {
         this.dropSession(sessionId, session, true);
         this.closing.delete(sessionId);
-        if (options?.writeUp === true && !isReservedHouseSession(sessionId) && await this.waitForSessionClose(sessionId, session)) {
+        if (options?.writeUp === true && !session.topic && !isReservedHouseSession(sessionId) && await this.waitForSessionClose(sessionId, session)) {
           session.writeUpTask ??= this.writeUp(sessionId, session);
           await session.writeUpTask;
         }
@@ -1344,6 +1424,7 @@ export class ClaudeCode implements Backend {
   }
 
   async close(): Promise<void> {
+    this.clearTopicBookmark();
     await Promise.allSettled([...this.starting.values()]);
     const prepared = this.takePrepared();
     if (prepared !== undefined) {
@@ -1356,6 +1437,9 @@ export class ClaudeCode implements Backend {
 
   private sessionFor(turn: Turn, timing?: TurnTiming): Promise<Session> {
     const sessionId = turn.sessionId;
+    if (this.continuation?.turn.sessionId === sessionId && this.continuation.turn !== turn) {
+      return Promise.reject(new Error('claudecode: session unavailable'));
+    }
     if (this.closing.has(sessionId)) {
       return Promise.reject(new Error('claudecode: session is closing'));
     }
@@ -1464,6 +1548,7 @@ export class ClaudeCode implements Backend {
 
   private async createSession(turn: Turn, prepared = false): Promise<Session> {
     const sessionId = turn.sessionId;
+    const topic = this.continuation?.turn === turn;
     const queue = new AsyncQueue<SDKUserMessage>();
     const context: Session['context'] = { current: null };
     // The creating turn's effort/model win over daemon defaults for non-voice
@@ -1477,13 +1562,14 @@ export class ClaudeCode implements Backend {
       ...(turn.effort !== undefined && { effort: turn.effort }),
       ...(turn.model !== undefined && { model: turn.model }),
       ...(trial && { systemPrompt: renderPrompt(HOUSEHOLD_PROMPT) }),
+      ...(topic && { systemPrompt: TOPIC_PROMPT, mcpServers: {}, allowedTools: [] }),
       ...(isVoice && { model: this.config.voiceModel ?? DEFAULT_VOICE_MODEL }),
     };
     // The home-assistant reference loads beside the memory index: both are
     // spawn-time reads, and neither waits on the other.
     const haPromptLoad = this.haPromptFor(turn);
     let memoryIndex: string | undefined;
-    if (!trial && this.config.memory !== undefined && this.config.systemPrompt !== undefined) {
+    if (!topic && !trial && this.config.memory !== undefined && this.config.systemPrompt !== undefined) {
       try {
         memoryIndex = await this.config.memory.index();
       } catch (error) {
@@ -1498,7 +1584,7 @@ export class ClaudeCode implements Backend {
     const options = buildOptions(
       config,
       () => context.revoked || context.signal?.aborted ? null : context.current,
-      this.resumable.get(sessionId),
+      topic ? undefined : this.resumable.get(sessionId),
       turn.meta,
       async (toolUseID) => {
         const followsUnspokenTool = await toolUses.wait(
@@ -1518,9 +1604,11 @@ export class ClaudeCode implements Backend {
       memoryIndex,
       haPrompt,
     );
-    if (trial) options.persistSession = false;
+    if (trial || topic) options.persistSession = false;
+    if (topic) options.tools = [];
     const handle = this.queryFn({ prompt: queue, options });
     const session: Session = {
+      topic,
       queue,
       iterator: handle[Symbol.asyncIterator](),
       handle,
@@ -1529,7 +1617,7 @@ export class ClaudeCode implements Backend {
       context,
       toolUses,
       // A prepared session has no conversation yet; adoption attaches its recorder.
-      recorder: prepared || trial ? NULL_RECORDER : makeRecorder(this.config.recordDir, sessionId, this.logger),
+      recorder: prepared || trial || topic ? NULL_RECORDER : makeRecorder(this.config.recordDir, sessionId, this.logger),
       options,
       completedTurns: 0,
       ...(trial && { houseIdentity: JSON.stringify([turn.meta?.satellite, turn.meta?.device, turn.meta?.area]) }),
