@@ -22,8 +22,11 @@ try {
   const config = loadConfig(process.env);
   const memory = config.memoryDir === undefined
     ? undefined
-    : new MemoryStore({ dir: config.memoryDir, logger });
-  const backend = new ClaudeCode({
+    : new MemoryStore({
+      dir: config.memoryDir, logger,
+      onForget: () => { backend.clearTopicBookmark(); },
+    });
+  const backend: ClaudeCode = new ClaudeCode({
     bin: config.bin,
     policy: turnPolicy(logger),
     logger,

@@ -175,10 +175,12 @@ describe('personal voice context', () => {
     await backend.prestartVoiceSession(sessionId + '-car', true);
     await collect(await backend.converse({ sessionId: sessionId + '-car', meta, text }));
     await backend.prestartVoiceSession(sessionId);
+    for (const overrides of [{ user: 'other' }, { surface: 'home-assistant' }]) {
+      await expect(backend.converse({ sessionId, meta: { ...meta, ...overrides }, text }))
+        .rejects.toThrow(/mismatched personal voice/);
+    }
     for (const t of [
       { meta: { ...meta, voice_mode: 'interpreter' }, text },
-      { meta: { ...meta, user: 'other' }, text },
-      { meta: { ...meta, surface: 'home-assistant' }, text },
       { meta, text: text + '\n\nQuestion:\nnew query' },
       { meta, text: text + '\n\nmode changed' },
       { meta, text: 'Old topic' },

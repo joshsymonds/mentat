@@ -32,6 +32,8 @@ export interface MemoryStoreOptions {
   now?: () => Date;
   capBytes?: number;
   git?: string;
+  /** Invalidate volatile context even when another MCP client forgot the fact. */
+  onForget?: () => void;
 }
 
 export const MEMORY_INDEX_CAP_BYTES = 16384;
@@ -51,6 +53,7 @@ export class MemoryStore {
   private readonly now: () => Date;
   private readonly capBytes: number;
   private readonly git: string;
+  private readonly onForget: (() => void) | undefined;
 
   constructor(options: MemoryStoreOptions) {
     this.dir = resolve(options.dir);
@@ -58,6 +61,7 @@ export class MemoryStore {
     this.now = options.now ?? (() => new Date());
     this.capBytes = options.capBytes ?? MEMORY_INDEX_CAP_BYTES;
     this.git = options.git ?? 'git';
+    this.onForget = options.onForget;
   }
 
   async index(): Promise<string> {
@@ -136,6 +140,7 @@ export class MemoryStore {
         ...this.protectedNames(existing, date),
       ];
       await this.commitChange(id, tier, 'forget', existing, text, entries);
+      this.onForget?.();
       this.reportIndexSize(nextSize);
     });
   }

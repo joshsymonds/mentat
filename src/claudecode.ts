@@ -687,8 +687,8 @@ interface Session {
   recorder: Recorder;
   options: Options;
   completedTurns: number;
-  /** Completed home-assistant turns, the write-up's only source for that surface. */
-  householdTurns: WriteUpTurn[];
+  /** Completed exchanges without room, recall or worker context. */
+  answeredExchanges: WriteUpTurn[];
   lastSurface?: string;
   lastResult?: { sessionId: string };
   writeUpTask?: Promise<void>;
@@ -835,6 +835,12 @@ export class ClaudeCode implements Backend {
     const turn = { ...input };
     if (isReservedHouseSession(turn.sessionId)) {
       throw new Error('claudecode: reserved household session');
+    }
+    // A resumed phone child can still contain earlier personal context.
+    // A room or chat request must never adopt one through a reused ID.
+    if (this.voiceTranscript(turn.sessionId) &&
+        (turn.meta?.surface !== 'voice' || turn.meta.user !== 'josh')) {
+      throw new Error('claudecode: mismatched personal voice session');
     }
     return this.runTurn(turn);
   }
@@ -1145,7 +1151,10 @@ export class ClaudeCode implements Backend {
             session.lastResult = { sessionId: event.result.sessionId };
             if (!session.topic) this.recordResume(sessionId, event.result.sessionId);
             if (!isReservedHouseSession(sessionId) && turn.meta?.surface === HOUSEHOLD_SURFACE) {
-              session.householdTurns.push({ user: turn.text, reply: event.result.text });
+              session.answeredExchanges.push({ user: turn.text, reply: event.result.text });
+            } else if (!session.topic && this.voiceTranscript(sessionId)) {
+              const user = recallQuestion(turn);
+              if (user !== undefined) session.answeredExchanges.push({ user, reply: event.result.text });
             }
           }
           yield event;
@@ -1221,19 +1230,22 @@ export class ClaudeCode implements Backend {
     this.dropSession(sessionId, session);
   }
 
-  /**
-   * Runs a private, bounded memory write-up. Every surface but home-assistant
-   * forks the completed conversation. A home-assistant session writes up from
-   * its answered turns as data alone: no resume, no fork, and no household
-   * allowlist, which would deny the write-up's memory tools.
-   */
+  // Apply to respawns too. The CLI history can include recalled facts from
+  // an earlier child even when this process never performed a lookup.
+  private voiceTranscript(sessionId: string): boolean {
+    return sessionId.startsWith('voice-android-') && this.config.memory?.recall !== undefined;
+  }
+
+  /** Write up enriched calls and household turns from answered exchanges
+   * alone. Forking those sessions would replay injected context as input. */
   private async writeUp(sessionId: string, session: Session): Promise<void> {
     const memory = this.config.memory;
     const readTombstones = (): Promise<string> =>
       memory?.tombstones?.() ?? Promise.reject(new Error('memory tombstones unavailable'));
     const originalSessionId = session.lastResult?.sessionId;
-    const householdWriteUp = session.lastSurface === HOUSEHOLD_SURFACE;
-    const answered = answeredTurns(session.householdTurns);
+    const personal = this.voiceTranscript(sessionId);
+    const transcriptOnly = personal || session.lastSurface === HOUSEHOLD_SURFACE;
+    const answered = answeredTurns(session.answeredExchanges);
     if (
       memory?.tombstones === undefined ||
       session.completedTurns === 0 ||
@@ -1242,7 +1254,7 @@ export class ClaudeCode implements Backend {
       originalSessionId === '' ||
       session.lastSurface === 'claude.ai' ||
       session.lastSurface === 'claude_ai' ||
-      (householdWriteUp && answered.length === 0)
+      (transcriptOnly && answered.length === 0)
     ) {
       return;
     }
@@ -1280,7 +1292,7 @@ export class ClaudeCode implements Backend {
       };
       const options: Options = {
         ...base,
-        ...(!householdWriteUp && { resume: originalSessionId, forkSession: true }),
+        ...(!transcriptOnly && { resume: originalSessionId, forkSession: true }),
         canUseTool: decide,
         hooks: {
           ...(session.options.hooks ?? {}),
@@ -1310,8 +1322,8 @@ export class ClaudeCode implements Backend {
           ],
         },
       };
-      const prompt = householdWriteUp
-        ? writeUpTranscriptPrompt(index, tombstones, answered)
+      const prompt = transcriptOnly
+        ? writeUpTranscriptPrompt(index, tombstones, answered, personal ? 'personal call' : 'household speaker')
         : writeUpPrompt(index, tombstones);
       handle = this.queryFn({ prompt: oneMessagePrompt(prompt), options });
       const iterator = handle[Symbol.asyncIterator]();
@@ -1621,7 +1633,7 @@ export class ClaudeCode implements Backend {
       options,
       completedTurns: 0,
       ...(trial && { houseIdentity: JSON.stringify([turn.meta?.satellite, turn.meta?.device, turn.meta?.area]) }),
-      householdTurns: [],
+      answeredExchanges: [],
       dead: false,
       closed: false,
     };

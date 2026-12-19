@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 
 import { ClaudeCode } from '../src/claudecode.ts';
+import { topicDispatch } from '../src/continuity.ts';
 import { nullLogger } from '../src/log.ts';
 import { MemoryStore } from '../src/memory.ts';
 import { turnPolicy } from '../src/policy.ts';
@@ -25,15 +26,18 @@ print(json.dumps(turn_request(sys.argv[1], text)))
 
 it('recalls a current everyday detail on personal voice, then honors forgetting on the next turn', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mentat-context-'));
-  const memory = new MemoryStore({ dir, logger: nullLogger });
+  const memory = new MemoryStore({ dir, logger: nullLogger, onForget: () => { backend.clearTopicBookmark(); } });
   const inputs: string[] = [];
-  const backend = new ClaudeCode({
+  const forks: unknown[] = [];
+  const backend: ClaudeCode = new ClaudeCode({
+    topicHandoff: true,
     bin: '/unused', policy: turnPolicy(nullLogger), logger: nullLogger, memory,
     systemPrompt: 'Synthetic voice prompt',
     voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'test-only' },
-    queryFn: ({ prompt }) => ({
+    queryFn: ({ prompt, options }) => ({
       async *[Symbol.asyncIterator]() {
         for await (const message of prompt) {
+          forks.push([options.resume, options.forkSession]);
           inputs.push(JSON.stringify(message.message.content));
           yield { type: 'result', subtype: 'success', is_error: false, result: 'ok',
             stop_reason: 'end_turn', session_id: 'synthetic', total_cost_usd: 0,
@@ -73,13 +77,36 @@ it('recalls a current everyday detail on personal voice, then honors forgetting 
     await post('conversation', request);
     expect(inputs[0]).toContain('dawn on Saturdays');
     await post('conversation', JSON.stringify({ session_id: 'ha-room', text: question,
-      meta: { surface: 'home-assistant', user: 'josh', area: 'Kitchen' } }));
+      meta: { surface: 'home-assistant', user: 'josh', area: 'Kitchen', satellite_id: 'assist_satellite.kitchen',
+        device_id: 'mic', room_state: '{"lights_on":1,"lights_known":2}' } }));
     expect(inputs[1]).not.toContain('dawn on Saturdays');
+    expect(inputs[1]).toContain('1 of 2');
+
+    const owner = { user: 'josh', voice_mode: 'normal', driving: false } as const;
+    const resume = { ...owner, action: 'continue', sessionId: 'new-chat', surface: 'chat', question } as const;
+    backend[topicDispatch]({ ...owner, sessionId: 'voice-android-device', surface: 'voice',
+      action: 'bookmark', topic: 'Pear Orchard' });
+    await expect(memory.forget('orchard', 'everyday', 'missing')).rejects.toThrow(/missing/);
+    expect(backend[topicDispatch](resume).kind).toBe('continuation');
     await memory.forget('orchard', 'everyday', fact);
+    expect(backend[topicDispatch](resume).kind).toBe('unavailable');
     await post('conversation', request);
     expect(inputs[2]).not.toContain('dawn on Saturdays');
     expect(inputs).toHaveLength(3);
     expect(inputs.join('')).not.toContain('canary');
+
+    await backend.closeSession('voice-android-device', { writeUp: true });
+    expect(forks[3]).toEqual([undefined, undefined]);
+    expect(inputs[3]).toContain('personal call');
+    expect(inputs[3]).toContain(question);
+    expect(inputs[3]).not.toMatch(/dawn on Saturdays|Synthetic card|Old question|canary/);
+    await backend.closeSession('ha-room', { writeUp: true });
+    expect(forks[4]).toEqual([undefined, undefined]);
+    expect(inputs[4]).toContain('household speaker');
+    expect(inputs[4]).toContain(question);
+    expect(inputs[4]).not.toMatch(/snapshot|1 of 2|dawn on Saturdays|canary/);
+    await expect(backend.converse({ sessionId: 'voice-android-device', text: question,
+      meta: { surface: 'home-assistant', user: 'josh' } })).rejects.toThrow(/mismatched personal voice/);
   } finally {
     server.close();
     await backend.close();
