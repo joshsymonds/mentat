@@ -254,3 +254,17 @@ describe('ModelHistory', () => {
     ]);
   });
 });
+
+it('snapshots exact PCM at enqueue only for bounded claim-matched wake clips', async () => {
+  const clip = { event: 'wake.clip', session: 'wake-' + uuid, claim: uuid, device: 'one' };
+  const pcm = Buffer.alloc(96_000, 0x81);
+  const expected = pcm.toString('base64');
+  expect(await capture(() => {
+    history({ ...clip, pcm16le: Buffer.alloc(96002) });
+    history({ ...clip, pcm16le: Buffer.alloc(3) });
+    history({ ...clip, session, pcm16le: pcm });
+    history({ ...base, pcm16le: pcm });
+    history({ ...clip, pcm16le: pcm });
+    pcm.fill(0);
+  })).toEqual([base, { ...clip, pcm16le: expected }]);
+});

@@ -16,6 +16,7 @@ export interface HistoryEvent {
   index?: number;
   ms?: number;
   metrics?: Metrics;
+  pcm16le?: Buffer;
 }
 
 const MAX_LINE = 262_144;
@@ -54,7 +55,7 @@ function encode(entry: unknown): Buffer | undefined {
       (tool !== undefined && !matches(tool, toolName)) ||
       (outcome !== undefined && !matches(outcome, /^[A-Za-z0-9][A-Za-z0-9_-]*$/, 64)) ||
       (language !== undefined && !matches(language, /^[A-Za-z][A-Za-z0-9_-]*$/, 32)) ||
-      (device !== undefined && !matches(device, /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/)) ||
+      (device !== undefined && !matches(device, /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/, 255)) ||
       (claim !== undefined && !matches(claim, claimId)) ||
       (index !== undefined && (!nonnegative(index) || !Number.isSafeInteger(index))) ||
       (ms !== undefined && !nonnegative(ms))) return;
@@ -72,9 +73,16 @@ function encode(entry: unknown): Buffer | undefined {
       metrics[key] = value;
     }
   }
+  let pcm16le: string | undefined;
+  if (event === 'wake.clip') {
+    const pcm = entry.pcm16le;
+    if (!Buffer.isBuffer(pcm) || pcm.length < 2 || pcm.length > 96_000 || pcm.length % 2 ||
+        !claim || !device || session !== 'wake-' + claim) return;
+    pcm16le = pcm.toString('base64');
+  }
   const line = JSON.stringify({
     session, event, at: new Date().toISOString(), turn, text, model, tool, outcome,
-    language, device, claim, index, ms, metrics,
+    language, device, claim, index, ms, metrics, pcm16le,
   }) + '\n';
   return Buffer.byteLength(line) <= MAX_LINE ? Buffer.from(line) : undefined;
 }

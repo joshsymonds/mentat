@@ -4,7 +4,8 @@ import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import * as voiceHistory from '../src/voice-history.ts';
 
 import { buildOptions, ClaudeCode } from '../src/claudecode.ts';
 import { nullLogger } from '../src/log.ts';
@@ -178,5 +179,72 @@ it('keeps trusted endpoints off the phone listener even for valid phones', async
     hub.close();
     server.closeAllConnections();
     server.close();
+  }
+});
+
+it('binds one short diagnostic clip per fresh winner and loser without consuming a voice grant', async () => {
+  const hub = new PhoneHub(devices, worker, nullLogger);
+  const backend = new ClaudeCode({ bin: '/unused', logger: nullLogger, policy: turnPolicy(nullLogger) });
+  const handler = createHandler(backend, new SessionTracker(), nullLogger, undefined, undefined, hub);
+  const local = createServer(handler);
+  const phone = createServer(phoneIngress(hub, handler));
+  const recorded = vi.spyOn(voiceHistory, 'history').mockImplementation(() => undefined);
+  vi.stubEnv('MENTAT_HISTORY_SOCKET', '/test-only');
+  try {
+    const listen = async (server: typeof local) => {
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('missing loopback address');
+      return 'http://127.0.0.1:' + String(address.port) + '/v1/wake/';
+    };
+    const ha = await listen(local);
+    const mobile = await listen(phone);
+    const claim = async (digit: string, id: string, quality: number) => {
+      const response = await fetch((digit === '3' ? ha : mobile) + 'claim', {
+        method: 'POST', headers: auth(digit),
+        body: JSON.stringify({ id, quality, confidence: 1, active: false, headset: false,
+          ...(digit === '3' && { satellite: 'assist_satellite.den' }) }),
+      });
+      return { decision: await response.json(), clip: response.headers.get('x-mentat-wake-clip') };
+    };
+    const upload = async (digit: string, id: string, size = 2, type = 'application/octet-stream') =>
+      (await fetch((digit === '3' ? ha : mobile) + 'clip', {
+        method: 'POST', headers: { ...auth(digit), 'content-type': type, 'x-mentat-wake': id },
+        body: Buffer.alloc(size, 17),
+      })).status;
+    const mine = randomUUID(), other = randomUUID(), speaker = randomUUID();
+    expect(await Promise.all([claim('1', mine, 96), claim('2', other, 84), claim('3', speaker, 80)])).toEqual([
+      { decision: { id: mine, won: true }, clip: mine },
+      { decision: { id: other, won: false }, clip: null },
+      { decision: { id: speaker, won: false }, clip: speaker },
+    ]);
+    expect(await upload('2', mine)).toBe(403);
+    expect(await upload('2', other)).toBe(403);
+    expect(await upload('1', speaker)).toBe(403);
+    expect(await upload('1', mine, 96000)).toBe(204);
+    expect(await upload('3', speaker, 16000)).toBe(204);
+    expect(hub.arbiter.consume('one', mine)).toBe(true);
+    expect(await upload('1', mine)).toBe(403);
+    expect((await claim('1', mine, 96)).clip).toBeNull();
+    expect(await upload('1', mine)).toBe(403);
+    for (const [size, type] of [[3, undefined], [96002, undefined], [4, 'text/plain']] as const) {
+      const id = randomUUID();
+      expect((await claim('1', id, 65)).clip).toBe(id);
+      expect(await upload('1', id, size, type)).toBe(400);
+    }
+    const clips = recorded.mock.calls.map(([entry]) => entry).filter(entry => entry.event === 'wake.clip');
+    expect(clips).toHaveLength(2);
+    expect(clips[0]).toMatchObject({ claim: mine, session: 'wake-' + mine, device: 'one', outcome: 'won',
+      metrics: { samples: 48000, duration_ms: 3000 } });
+    expect(clips[1]).toMatchObject({ claim: speaker, device: 'assist_satellite.den', outcome: 'lost' });
+    expect(clips[0]?.pcm16le?.every(byte => byte === 0)).toBe(true);
+    vi.stubEnv('MENTAT_HISTORY_SOCKET', '');
+    expect((await claim('1', randomUUID(), 80)).clip).toBeNull();
+  } finally {
+    vi.unstubAllEnvs();
+    recorded.mockRestore();
+    for (const server of [local, phone]) { server.closeAllConnections(); server.close(); }
+    hub.close();
+    await backend.close();
   }
 });

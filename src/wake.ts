@@ -81,7 +81,8 @@ export class WakeArbiter {
   private cooldownUntil = 0;
   private closed = false;
 
-  claim(device: string, kind: Kind, body: unknown, signal?: AbortSignal): Promise<Decision> {
+  claim(device: string, kind: Kind, body: unknown, signal?: AbortSignal,
+    onFresh?: (source: string) => void): Promise<Decision> {
     const entry = candidate(device, kind, body);
     if (!entry) return Promise.reject(new TypeError('Invalid wake claim'));
     const { id } = entry;
@@ -92,6 +93,7 @@ export class WakeArbiter {
     // this arbiter's lifetime. Fail closed instead of evicting replay guards.
     if (this.seen.size >= MAX_IDS) return Promise.reject(new RangeError('Wake claim capacity exhausted'));
     this.seen.add(id);
+    onFresh?.(entry.device);
 
     const now = performance.now();
     // An incoming request can run before an overdue timer in the event loop.

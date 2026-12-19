@@ -4,12 +4,14 @@ import type { IncomingMessage, RequestListener } from 'node:http';
 
 import { DeviceRegistry } from './devices.ts';
 import type { Logger } from './log.ts';
+import { WakeClips } from './wake-clips.ts';
 import { WakeArbiter } from './wake.ts';
 
 export const ROUTE_HEADER = 'x-mentat-route';
 
 export class PhoneHub {
   readonly devices: DeviceRegistry;
+  readonly clips = new WakeClips();
   readonly arbiter = new WakeArbiter();
   readonly #worker: Buffer;
 
@@ -28,6 +30,7 @@ export class PhoneHub {
   }
 
   close(): void {
+    this.clips.close();
     this.arbiter.close();
     this.devices.close();
   }
@@ -49,7 +52,7 @@ export function loadPhones(env: NodeJS.ProcessEnv, logger: Logger): PhoneHub | u
 // Expose only this listener to phones. The general handler also serves
 // trusted local chat, worker and MCP clients that never present a phone key.
 const phonePaths = new Set([
-  'POST /v1/wake/claim', 'POST /v1/voice/token',
+  'POST /v1/wake/claim', 'POST /v1/wake/clip', 'POST /v1/voice/token',
   'GET /v1/phone/commands', 'POST /v1/phone/results',
 ]);
 

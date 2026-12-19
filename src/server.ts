@@ -112,23 +112,35 @@ export function createHandler(
 ): RequestListener {
   return (req, res) => {
     const device = hub?.devices.authenticate(req.headers.authorization);
+    if (req.method === 'POST' && req.url === '/v1/wake/clip') {
+      if (!hub || !device) { fail(res, 403, 'registered device required'); return; }
+      void hub.clips.upload(device, req, res).catch(() => res.destroy());
+      return;
+    }
     if (req.method === 'POST' && req.url === '/v1/wake/claim') {
       if (!hub || !device) { fail(res, 403, 'registered device required'); return; }
       const controller = new AbortController();
       res.once('close', () => { controller.abort(); });
       void readJsonBody(req, res, 1024).then(async body => {
         if (body === undefined || res.destroyed) return;
-        const result = await hub.arbiter.claim(device.id, device.kind, body, controller.signal);
-        if (!controller.signal.aborted) sendJson(res, result);
-        if (device.owner !== 'justin' && process.env.MENTAT_HISTORY_SOCKET) {
+        let source: string | undefined;
+        const result = await hub.arbiter.claim(device.id, device.kind, body, controller.signal,
+          name => { source = name; });
+        if (!controller.signal.aborted) {
+          if (source && hub.clips.offer(device, source, result.id, result.won)) {
+            res.setHeader('X-Mentat-Wake-Clip', result.id);
+          }
+          sendJson(res, result);
+        }
+        if (source && device.owner !== 'justin' && process.env.MENTAT_HISTORY_SOCKET) {
           const fields = z.object({
-            satellite: z.string().optional(), confidence: z.number(), quality: z.number().optional(),
+            confidence: z.number(), quality: z.number().optional(),
             active: z.boolean(), headset: z.boolean(),
           }).safeParse(body);
           if (fields.success) {
-            const { satellite, confidence, quality, active, headset } = fields.data;
+            const { confidence, quality, active, headset } = fields.data;
             history({
-              session: 'wake-' + result.id, event: 'wake.result', device: satellite ?? device.id,
+              session: 'wake-' + result.id, event: 'wake.result', device: source,
               outcome: result.won ? 'won' : 'lost', claim: result.id,
               metrics: { confidence, active, headset, ...(quality !== undefined && { quality }) },
             });
