@@ -5,6 +5,8 @@ import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { nullLogger } from '../src/log.ts';
+import { parseMemoryRecord } from '../src/memory-format.ts';
+import { writeUpToolDecision } from '../src/writeup.ts';
 import {
   MEMORY_INDEX_CAP_BYTES,
   MemoryStore,
@@ -184,13 +186,17 @@ describe('MemoryStore', () => {
     expect(git(firstDirectory(), 'show', 'HEAD:rowan.md')).toContain('committed fact');
   });
 
-  it('restores the previous file when git commit fails', async () => {
+  it.each([false, true])('rolls back a failed correction (pre-existing empty tombstone file %s)', async (emptyFile) => {
     const dir = mkdtempSync(join(tmpdir(), 'mentat-memory-fail-'));
     directories.push(dir);
     const realGit = gitExecutable();
     const shim = join(dir, 'git-shim');
     writeFileSync(shim, `#!/bin/sh\nif [ -f "${join(dir, 'fail-commit')}" ] && [ "$1" = "-C" ] && [ "$3" = "commit" ]; then exit 23; fi\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
     const memoryDir = join(dir, 'memory');
+    if (emptyFile) {
+      mkdirSync(memoryDir);
+      writeFileSync(join(memoryDir, '_tombstones.md'), '');
+    }
     const store = makeStore({ dir: memoryDir, git: shim });
     const first = await store.save({
       id: 'rowan', tier: 'everyday', header: header(), facts: ['original fact'], source: 'josh',
@@ -203,6 +209,17 @@ describe('MemoryStore', () => {
     })).rejects.toThrow(/commit/i);
     expect(readFileSync(join(memoryDir, 'rowan.md'), 'utf8')).toContain('original fact');
     expect(readFileSync(join(memoryDir, 'rowan.md'), 'utf8')).not.toContain('replacement fact');
+    expect(await store.tombstones()).toBe('');
+    expect(git(memoryDir, 'status', '--porcelain')).toBe('');
+
+    rmSync(join(dir, 'fail-commit'));
+    const reopened = makeStore({ dir: memoryDir });
+    await reopened.save({
+      id: 'rowan', tier: 'everyday', header: header(), source: 'josh', revision: first.revision,
+      facts: ['original fact', 'additional fact'],
+    }, 'write-up');
+    expect(await reopened.tombstones()).toBe('');
+    expect(git(memoryDir, 'show', 'HEAD:rowan.md')).toContain('additional fact');
   });
 
   it('looks up private records by case-insensitive keywords without matching everyday records', async () => {
@@ -374,9 +391,15 @@ describe('MemoryStore', () => {
 
     await store.forget('rowan', 'private');
 
-    await expect(store.tombstones()).resolves.toBe(
-      '- [2026-09-30] rowan (private): record forgotten — Synthetic Rowan: Empty record summary\n',
+    const tombstones = await store.tombstones();
+    expect(tombstones).toBe(
+      '- [2026-09-30] rowan (private): record forgotten — Synthetic Rowan: Empty record summary\n' +
+      '- [2026-09-30] rowan (private): protected name — Synthetic Rowan\n' +
+      '- [2026-09-30] rowan (private): protected name — Rowan alias\n',
     );
+    expect(writeUpToolDecision('mcp__mentat__memory_save', {
+      id: 'new-id', name: 'Somebody Else', aliases: ['  rowan ALIAS  '], facts: [],
+    }, tombstones).behavior).toBe('deny');
     expect(git(firstDirectory(), 'show', 'HEAD:_tombstones.md')).toContain(
       'rowan (private): record forgotten — Synthetic Rowan: Empty record summary',
     );
@@ -402,6 +425,11 @@ describe('MemoryStore', () => {
 
     expect(readFileSync(join(dir, 'rowan.md'), 'utf8')).toBe(record);
     await expect(store.tombstones()).resolves.toBe(tombstones);
+    expect(git(dir, 'status', '--porcelain')).toBe('');
+    rmSync(join(parent, 'fail-commit'));
+    await store.forget('rowan', 'everyday', 'second fact');
+    expect(git(dir, 'show', 'HEAD:_tombstones.md')).toContain('second fact');
+    expect((await store.read('rowan')).text).not.toContain('second fact');
   });
 
   it('refuses invalid forget ids and symlink record paths', async () => {
@@ -428,5 +456,173 @@ describe('MemoryStore', () => {
 
     await expect(store.read('../outside')).rejects.toThrow(/id/i);
     await expect(store.read('rowan')).rejects.toThrow(/symbolic link|symlink/i);
+  });
+});
+
+describe('automatic memory saves', () => {
+  const retained = '[2025-04-09, third-party] The gate opens at dawn.';
+  const original = {
+    id: 'orchard', tier: 'everyday' as const, source: 'josh' as const,
+    header: header({ name: 'North Orchard', aliases: ['Pear Grove'], summary: 'Harvest in July.' }),
+    facts: ['Harvest in July.', retained],
+  };
+  const unrelated = {
+    ...original, id: 'museum', header: header({ name: 'City Museum', aliases: [], summary: 'Opening times' }),
+    facts: ['Closed on Tuesdays.'],
+  };
+
+  it('commits a correction and its protection together, including renamed identities and retired aliases', async () => {
+    const store = makeStore();
+    const dir = firstDirectory();
+    const first = await store.save(original);
+    expect(await store.tombstones()).toBe('');
+    const correction = {
+      ...original, revision: first.revision,
+      header: header({ name: 'West Orchard', aliases: ['The Grove'], summary: 'Harvest in August.' }),
+      facts: ['Harvest in August.', retained],
+    };
+    const updated = await store.save(correction);
+    const reopened = makeStore({ dir });
+    const protectedText = await reopened.tombstones();
+    expect(git(dir, 'rev-list', '--count', 'HEAD')).toBe('2');
+    expect(git(dir, 'show', 'HEAD:_tombstones.md')).toBe(protectedText.trimEnd());
+    expect(protectedText).toContain('[2026-09-30, josh] Harvest in July.');
+    expect(protectedText).not.toContain(retained);
+    const record = await reopened.read(original.id);
+    expect(record.revision).toBe(updated.revision);
+    expect(parseMemoryRecord(record.text).facts).toEqual(['[2026-09-30, josh] Harvest in August.', retained]);
+
+    for (const proposal of [
+      { ...original, revision: updated.revision },
+      { ...correction, revision: updated.revision, facts: [...correction.facts, 'Pick the fruit in midsummer.'] },
+      { ...unrelated, id: original.id, tier: 'private' as const },
+      { ...unrelated, header: { ...unrelated.header, name: '  PEAR   grove ' } },
+      { ...unrelated, header: { ...unrelated.header, aliases: ['North Orchard'] } },
+      { ...unrelated, header: { ...unrelated.header, summary: 'Dates: Harvest in July. Admission free.' } },
+    ]) {
+      await expect(reopened.save(proposal, 'write-up')).rejects.toThrow(/explicit edit/);
+    }
+    expect(await reopened.read(original.id)).toEqual(record);
+    expect(git(dir, 'rev-list', '--count', 'HEAD')).toBe('2');
+    expect(git(dir, 'status', '--porcelain')).toBe('');
+    await reopened.save(unrelated, 'write-up');
+    const restored = await reopened.save({ ...original, revision: updated.revision });
+    expect(restored).toEqual(first);
+    // Even an ABA return to exactly the old content hash cannot revive an old approval.
+    await expect(reopened.save({
+      ...original, revision: first.revision, facts: [...original.facts, 'Another note'],
+    }, 'write-up')).rejects.toThrow(/explicit edit/);
+  });
+
+  it('allows additions and aliases but refuses silent data loss and reattribution', async () => {
+    const store = makeStore();
+    const saved = await store.save(original, 'write-up');
+    const update = { ...original, revision: saved.revision };
+    for (const proposal of [
+      { ...update, facts: ['Harvest in July.'] },
+      { ...update, facts: ['Harvest in July.', 'The gate opens at dawn.'] },
+      { ...update, header: { ...original.header, aliases: [] } },
+      { ...update, header: { ...original.header, summary: 'Different season' } },
+    ]) {
+      await expect(store.save(proposal, 'write-up')).rejects.toThrow(/preserve/);
+    }
+    const added = await store.save({
+      ...update, facts: [...original.facts, 'Picnic tables outside.'],
+      header: { ...original.header, aliases: ['Pear Grove', 'The Farm'] },
+    }, 'write-up');
+    expect(await store.tombstones()).toBe('');
+    const { facts, header: current } = parseMemoryRecord((await store.read(original.id)).text);
+    expect(facts).toContain(retained);
+    const correction = { ...original, facts, header: { ...current, summary: 'Season varies.' } };
+    const corrected = await store.save({ ...correction, revision: added.revision });
+    await expect(store.save({
+      ...correction, revision: corrected.revision, facts: [...facts, 'A summer harvest.'],
+    }, 'write-up')).rejects.toThrow(/explicit edit/);
+  });
+
+  it('scrubs a paraphrased summary and duplicate bodies without promoting retained facts or changing the paired tier', async () => {
+    const store = makeStore();
+    await store.save({
+      ...original, header: { ...original.header, summary: 'Pick fruit in the seventh month.' },
+      facts: [...original.facts, '[2024-01-01, inferred] HARVEST   IN JULY.'],
+    });
+    await store.save({ ...original, tier: 'private', header: { ...original.header, summary: 'Private hours' },
+      facts: ['Private appointment at noon.'] });
+    const paired = await store.lookup('appointment');
+    const capped = makeStore({ dir: firstDirectory(), capBytes: 1 });
+    await capped.forget(original.id, 'everyday', '[2026-09-30, josh] Harvest in July.');
+    const after = await store.read(original.id);
+    expect(parseMemoryRecord(after.text)).toEqual({
+      header: { ...original.header, summary: '-' }, facts: [retained],
+    });
+    expect(await store.index()).not.toMatch(/seventh|july|dawn|appointment|private/i);
+    expect(await store.index()).toContain('Pear Grove');
+    expect(await store.lookup('appointment')).toBe(paired);
+    const reopened = makeStore({ dir: firstDirectory() });
+    await expect(reopened.save({
+      ...original, revision: after.revision, header: { ...original.header, summary: '-' },
+      facts: [retained, 'Fruit is ready in month seven.'],
+    }, 'write-up')).rejects.toThrow(/explicit edit/);
+    await reopened.save({ ...original, revision: after.revision });
+    expect(await reopened.index()).toContain('Harvest in July.');
+  });
+
+  it('keeps private corrections and forgets out of everyday reads, including on restart', async () => {
+    const store = makeStore();
+    const hidden = { ...original, tier: 'private' as const };
+    const first = await store.save(hidden);
+    const correction = {
+      ...hidden, revision: first.revision, header: { ...hidden.header, summary: 'Late summer only' },
+      facts: ['Harvest in August.', retained],
+    };
+    const latest = await store.save(correction);
+    await expect(store.save({ ...hidden, revision: latest.revision }, 'write-up')).rejects.toThrow(/explicit edit/);
+    await store.forget(original.id, 'private', 'Harvest in August.');
+    const reopened = makeStore({ dir: firstDirectory() });
+    expect(await reopened.index()).toBe('');
+    await expect(reopened.read(original.id)).rejects.toThrow(/private/);
+    expect(await reopened.lookup('summer')).toBe('NO_MATCH');
+    expect(await reopened.lookup('harvest')).toBe('NO_MATCH');
+    expect(await reopened.lookup('dawn')).toContain(retained);
+    await expect(reopened.save({ ...unrelated, id: original.id }, 'write-up')).rejects.toThrow(/explicit edit/);
+    await expect(reopened.save({ ...unrelated, facts: ['Harvest in August.'] }, 'write-up')).rejects.toThrow(/explicit edit/);
+    await reopened.save(unrelated, 'write-up');
+    expect(await reopened.index()).not.toMatch(/orchard|harvest|dawn/i);
+  });
+
+  it('rechecks under the directory lock when a forget wins after proposal approval', async () => {
+    const owner = makeStore();
+    const worker = makeStore({ dir: firstDirectory() });
+    await owner.save(original);
+    const proposal = { ...unrelated, id: original.id, tier: 'private' as const };
+    expect(writeUpToolDecision('mcp__mentat__memory_save', {
+      ...proposal, ...proposal.header,
+    }, await worker.tombstones()).behavior).toBe('allow');
+    const forget = owner.forget(original.id, 'everyday');
+    const save = worker.save(proposal, 'write-up');
+    await Promise.all([forget, expect(save).rejects.toThrow(/explicit edit/)]);
+    expect(await worker.lookup('Tuesdays')).toBe('NO_MATCH');
+    expect(await worker.index()).toBe('');
+    expect(git(firstDirectory(), 'rev-list', '--count', 'HEAD')).toBe('2');
+  });
+
+  it('fails closed on an unreadable protection file and recovers without publishing a partial correction', async () => {
+    const store = makeStore();
+    const first = await store.save(original);
+    const dir = firstDirectory();
+    const tombstones = join(dir, '_tombstones.md');
+    symlinkSync(join(dir, 'orchard.md'), tombstones);
+    const correction = {
+      ...original, revision: first.revision, facts: [retained],
+      header: { ...original.header, summary: 'Hours only' },
+    };
+    await expect(store.save(correction)).rejects.toThrow(/symbolic link/);
+    await expect(store.save(unrelated, 'write-up')).rejects.toThrow(/symbolic link/);
+    expect((await store.read(original.id)).revision).toBe(first.revision);
+    expect(git(dir, 'rev-list', '--count', 'HEAD')).toBe('1');
+    rmSync(tombstones);
+    await store.save(correction);
+    expect(await store.tombstones()).toContain('Harvest in July.');
+    await store.save(unrelated, 'write-up');
   });
 });

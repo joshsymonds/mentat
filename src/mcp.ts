@@ -7,6 +7,7 @@ import { z } from 'zod';
 
 import { searchPlaces, type PlacesDeps, type PlacesLocation } from './places.ts';
 import type { MemoryStore } from './memory.ts';
+import { WRITE_UP_HEADER } from './writeup.ts';
 import type { PhoneBridge, PhoneLocationPayload, PhoneOutcome } from './phone.ts';
 
 const SUPPORTED_CHANNELS = ['sms'] as const;
@@ -432,7 +433,7 @@ export async function handleMcp(
             facts,
             source,
             ...(revision !== undefined && { revision }),
-          });
+          }, req.headers[WRITE_UP_HEADER] === undefined ? 'explicit' : 'write-up');
           return textResult(result.revision);
         } catch (error) {
           return errorResult(error);

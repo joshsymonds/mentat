@@ -23,6 +23,7 @@ import { monotonicClock, TurnTiming } from './timing.ts';
 import { Translator } from './translate.ts';
 import {
   answeredTurns,
+  WRITE_UP_HEADER,
   writeUpPrompt,
   writeUpToolDecision,
   writeUpTranscriptPrompt,
@@ -1157,23 +1158,30 @@ export class ClaudeCode implements Backend {
       // The base never carries the original session's resume; only a fork adds one back.
       const base: Options = { ...session.options };
       delete base.resume;
+      // Mark only the private write-up's connection. Even pre-approved tools
+      // must pass the store's final check, independent of model arguments.
+      const mentat = base.mcpServers?.mentat;
+      if (mentat !== undefined) {
+        if (mentat.type !== 'http') throw new Error('memory write-up requires HTTP Mentat MCP');
+        base.mcpServers = {
+          ...base.mcpServers,
+          mentat: { ...mentat, headers: { ...mentat.headers, [WRITE_UP_HEADER]: '1' } },
+        };
+      }
+      const decide = async (
+        tool: string, input: Record<string, unknown>,
+      ): Promise<ReturnType<typeof writeUpToolDecision>> => {
+        try {
+          const current = tool === 'mcp__mentat__memory_save' ? await readTombstones() : tombstones;
+          return writeUpToolDecision(tool, input, current);
+        } catch {
+          return { behavior: 'deny', message: 'Write-up cannot verify forgotten memory' };
+        }
+      };
       const options: Options = {
         ...base,
         ...(!householdWriteUp && { resume: originalSessionId, forkSession: true }),
-        canUseTool: async (toolName, input) => {
-          let decision: ReturnType<typeof writeUpToolDecision>;
-          try {
-            const currentTombstones = toolName === 'mcp__mentat__memory_save'
-              ? await readTombstones()
-              : tombstones;
-            decision = writeUpToolDecision(toolName, input, currentTombstones);
-          } catch {
-            decision = { behavior: 'deny', message: 'Write-up cannot verify forgotten memory' };
-          }
-          return decision.behavior === 'allow'
-            ? { behavior: 'allow', updatedInput: decision.updatedInput }
-            : { behavior: 'deny', message: decision.message };
-        },
+        canUseTool: decide,
         hooks: {
           ...(session.options.hooks ?? {}),
           PreToolUse: [
@@ -1187,15 +1195,7 @@ export class ClaudeCode implements Backend {
                   !Array.isArray(input.tool_input)
                     ? input.tool_input as Record<string, unknown>
                     : {};
-                let decision: ReturnType<typeof writeUpToolDecision>;
-                try {
-                  const currentTombstones = input.tool_name === 'mcp__mentat__memory_save'
-                    ? await readTombstones()
-                    : tombstones;
-                  decision = writeUpToolDecision(input.tool_name, toolInput, currentTombstones);
-                } catch {
-                  decision = { behavior: 'deny', message: 'Write-up cannot verify forgotten memory' };
-                }
+                const decision = await decide(input.tool_name, toolInput);
                 return decision.behavior === 'allow'
                   ? {}
                   : {

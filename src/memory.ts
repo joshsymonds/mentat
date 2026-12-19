@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { formatMemoryRecord, parseMemoryRecord, type FactSource, type MemoryHeader } from './memory-format.ts';
 import { formatMemoryIndex } from './memory-index.ts';
 import type { Logger } from './log.ts';
+import { normalizedFact, writeUpSaveDenial } from './writeup.ts';
 
 const execFileAsync = promisify(execFile);
 const locks = new Map<string, Promise<void>>();
@@ -97,80 +98,42 @@ export class MemoryStore {
       const existing = await this.readRecordPath(path);
       if (existing === undefined) throw new Error(`memory record ${id} is missing`);
 
-      const factToRemove = fact === undefined ? '' : this.findFact(existing.facts, fact) ?? '';
-      if (fact !== undefined && factToRemove === '') {
+      const target = fact === undefined ? undefined : this.findFact(existing.facts, fact);
+      if (fact !== undefined && target === undefined) {
         throw new Error(`memory fact is missing from record ${id}`);
       }
-      const removedFacts = factToRemove === '' ? existing.facts : [factToRemove];
+      // A summary can paraphrase any fact. Invalidate it as a unit, without
+      // promoting other body text into the index or increasing its byte count.
+      const body = target === undefined ? undefined : normalizedFact(target);
+      const removedFacts = existing.facts.filter((stored) => body === undefined || normalizedFact(stored) === body);
+      const text = fact === undefined ? undefined : existing.text.split('\n')
+        .filter((line) => !line.startsWith('- ') || !removedFacts.includes(line.slice(2)))
+        .map((line) => line.startsWith('summary: ') ? 'summary: -' : line)
+        .join('\n');
 
       const before = await this.everydayRecords();
-      const after = tier === 'everyday' && fact === undefined
-        ? before.filter((record) => record.id !== id)
-        : tier === 'everyday'
-          ? [...before.filter((record) => record.id !== id), this.toRecord(
-            id,
-            tier,
-            existing.text.split('\n').filter((line) => line !== `- ${factToRemove}`).join('\n'),
-          )]
-          : before;
-      const currentSize = Buffer.byteLength(this.formatIndex(before));
+      const after = tier === 'everyday' ? before.filter((record) => record.id !== id) : before;
+      if (tier === 'everyday' && text !== undefined) after.push(this.toRecord(id, tier, text));
       const nextSize = Buffer.byteLength(this.formatIndex(after));
-      if (nextSize > this.capBytes && nextSize > currentSize) {
-        throw new Error(`memory index would exceed ${String(this.capBytes)} byte cap`);
-      }
-
-      const tombstonesPath = join(this.dir, '_tombstones.md');
-      const previousTombstones = await this.readTombstonesFile();
       const date = this.localDate();
       const entries = [
         ...(fact === undefined
           ? [`- [${date}] ${id} (${tier}): record forgotten — ${existing.header.name}: ${existing.header.summary}`]
           : []),
         ...removedFacts.map((removedFact) => `- [${date}] ${id}: ${removedFact}`),
+        ...this.protectedNames(existing, date),
       ];
-      const nextTombstones = entries.length === 0
-        ? previousTombstones
-        : `${previousTombstones}${previousTombstones !== '' && !previousTombstones.endsWith('\n') ? '\n' : ''}${entries.join('\n')}\n`;
-      await this.ensureRepository();
-      try {
-        if (fact === undefined) {
-          await rm(path);
-        } else {
-          const lines = existing.text.split('\n');
-          const factLineIndex = lines.findIndex((line) => line === `- ${factToRemove}`);
-          if (factLineIndex < 0) throw new Error(`memory fact is missing from record ${id}`);
-          lines.splice(factLineIndex, 1);
-          await this.writeRecord(path, lines.join('\n'));
-        }
-        if (entries.length > 0) await this.writeRecord(tombstonesPath, nextTombstones);
-        await this.runGit('add', '-A');
-        await this.runGit('commit', '-m', `memory: forget ${id} (${tier})`);
-      } catch (error) {
-        await this.restoreRecord(path, existing.text);
-        await this.restoreRecord(tombstonesPath, previousTombstones === '' ? undefined : previousTombstones);
-        for (const stagedPath of [path, tombstonesPath]) {
-          try {
-            await this.runGit('reset', '--', stagedPath.slice(this.dir.length + 1));
-          } catch (resetError) {
-            this.logger.error('could not reset staged memory after failed forget', {
-              id,
-              error: this.errorMessage(resetError),
-            });
-          }
-        }
-        throw new Error(`memory commit failed for ${id}: ${this.errorMessage(error)}`, { cause: error });
-      }
-
+      await this.commitChange(id, tier, 'forget', existing, text, entries);
       this.reportIndexSize(nextSize);
     });
   }
 
   async tombstones(): Promise<string> {
     await this.ensureDirectory();
-    return this.readTombstonesFile();
+    return await this.readTombstonesFile() ?? '';
   }
 
-  async save(input: SaveInput): Promise<{ revision: string }> {
+  async save(input: SaveInput, origin: 'explicit' | 'write-up' = 'explicit'): Promise<{ revision: string }> {
     this.validateId(input.id);
     return this.withLock(async () => {
       await this.ensureDirectory();
@@ -193,12 +156,24 @@ export class MemoryStore {
           aliases: input.header.aliases.map((alias) => alias.trim()),
         },
       };
-      const before = await this.everydayRecords();
-      this.checkIdentityClashes(normalizedInput, await this.allRecords());
       const text = formatMemoryRecord(normalizedInput.header, normalizedInput.facts, normalizedInput.source, now);
-      const revision = this.revision(text);
-      const after = normalizedInput.tier === 'everyday'
-        ? [...before.filter((record) => record.id !== normalizedInput.id), this.toRecord(normalizedInput.id, normalizedInput.tier, text)]
+      const proposed = this.toRecord(input.id, input.tier, text);
+      const entries = existing === undefined ? [] : this.corrections(existing, proposed, this.localDate(now));
+      if (origin === 'write-up') {
+        // The owner can correct or forget between either SDK hook and MCP
+        // dispatch, even deleting the entire target of a proposed creation.
+        const denial = writeUpSaveDenial({
+          id: proposed.id, ...proposed.header, facts: proposed.facts,
+        }, await this.readTombstonesFile() ?? '');
+        if (denial !== undefined) throw new Error(denial);
+        if (entries.length > 0) throw new Error('Write-up must preserve existing memory and provenance');
+      }
+
+      const records = await this.allRecords();
+      this.checkIdentityClashes(normalizedInput, records);
+      const before = records.filter((record) => record.tier === 'everyday');
+      const after = input.tier === 'everyday'
+        ? [...before.filter((record) => record.id !== input.id), proposed]
         : before;
       const currentSize = Buffer.byteLength(this.formatIndex(before));
       const nextIndex = this.formatIndex(after);
@@ -209,28 +184,66 @@ export class MemoryStore {
         throw new Error(`memory index would exceed ${String(this.capBytes)} byte cap`);
       }
 
-      await this.ensureRepository();
-      const previousText = existing?.text;
-      await this.writeRecord(path, text);
-      try {
-        await this.runGit('add', '-A');
-        await this.runGit('commit', '-m', `memory: save ${input.id} (${input.tier})`);
-      } catch (error) {
-        await this.restoreRecord(path, previousText);
-        try {
-          await this.runGit('reset', '--', path.slice(this.dir.length + 1));
-        } catch (resetError) {
-          this.logger.error('could not reset staged memory after failed commit', {
-            id: input.id,
-            error: this.errorMessage(resetError),
-          });
-        }
-        throw new Error(`memory commit failed for ${input.id}: ${this.errorMessage(error)}`, { cause: error });
-      }
-
+      await this.commitChange(input.id, input.tier, 'save', existing, text, entries);
       this.reportIndexSize(nextSize);
-      return { revision };
+      return { revision: proposed.revision };
     });
+  }
+
+  private protectedNames(record: StoredRecord, date: string): string[] {
+    return [record.header.name, ...record.header.aliases].map((name) =>
+      `- [${date}] ${record.id} (${record.tier}): protected name — ${name}`);
+  }
+
+  // Additions leave automatic synthesis open. Replacing even a header-only
+  // detail or reattributing a dated fact reserves the identity for owner edits.
+  private corrections(previous: StoredRecord, next: StoredRecord, date: string): string[] {
+    const retained = new Set(next.facts);
+    const removed = previous.facts.filter((fact) => !retained.has(fact));
+    const changed = (['name', 'relation', 'contact', 'group', 'summary'] as const)
+      .some((key) => previous.header[key] !== undefined && previous.header[key] !== next.header[key]);
+    if (!changed && removed.length === 0 &&
+        previous.header.aliases.every((alias) => next.header.aliases.includes(alias))) return [];
+
+    const names = new Set([...this.protectedNames(previous, date), ...this.protectedNames(next, date)]);
+    return [
+      ...names,
+      ...removed.map((fact) => `- [${date}] ${previous.id} (${previous.tier}): superseded — ${fact}`),
+    ];
+  }
+
+  private async commitChange(
+    id: string, tier: Tier, action: 'save' | 'forget', existing: StoredRecord | undefined,
+    text: string | undefined, entries: string[],
+  ): Promise<void> {
+    const path = this.recordPath(id, tier);
+    const tombstones = join(this.dir, '_tombstones.md');
+    const previous = entries.length === 0 ? undefined : await this.readTombstonesFile();
+    await this.ensureRepository();
+    try {
+      // Publish invalidations first. A crash between renames must fail closed.
+      if (entries.length > 0) {
+        const prior = previous ?? '';
+        const separator = prior !== '' && !prior.endsWith('\n') ? '\n' : '';
+        await this.writeRecord(tombstones, `${prior}${separator}${entries.join('\n')}\n`);
+      }
+      if (text === undefined) await rm(path);
+      else await this.writeRecord(path, text);
+      await this.runGit('add', '-A');
+      await this.runGit('commit', '-m', `memory: ${action} ${id} (${tier})`);
+    } catch (error) {
+      await this.restoreRecord(path, existing?.text);
+      if (entries.length > 0) await this.restoreRecord(tombstones, previous);
+      const paths = entries.length === 0 ? [path] : [path, tombstones];
+      try {
+        await this.runGit('reset', '--', ...paths.map((file) => file.slice(this.dir.length + 1)));
+      } catch (resetError) {
+        this.logger.error('could not reset staged memory after failed commit', {
+          id, error: this.errorMessage(resetError),
+        });
+      }
+      throw new Error(`memory commit failed for ${id}: ${this.errorMessage(error)}`, { cause: error });
+    }
   }
 
   private async withLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -312,13 +325,13 @@ export class MemoryStore {
     await this.writeRecord(path, text);
   }
 
-  private async readTombstonesFile(): Promise<string> {
+  private async readTombstonesFile(): Promise<string | undefined> {
     const path = join(this.dir, '_tombstones.md');
     try {
       await this.assertRecordPath(path);
       return await readFile(path, 'utf8');
     } catch (error) {
-      if (this.isMissing(error)) return '';
+      if (this.isMissing(error)) return undefined;
       throw error;
     }
   }
@@ -328,8 +341,7 @@ export class MemoryStore {
       || storedFact.replace(/^\[\d{4}-\d{2}-\d{2}, (?:josh|inferred|third-party)\] /, '') === fact);
   }
 
-  private localDate(): string {
-    const now = this.now();
+  private localDate(now = this.now()): string {
     return [
       now.getFullYear(),
       String(now.getMonth() + 1).padStart(2, '0'),

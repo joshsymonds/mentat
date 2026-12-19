@@ -72,6 +72,23 @@ cap. The next ordinary home-assistant turn with no conversation of its own and t
 effort and model adopts it; a prepared session still unadopted after 60 s closes
 with no memory write-up.
 
+## Automatic memory updates
+
+An idle write-up can create a record or add information while retaining
+existing fields, facts and provenance. Correcting or removing details
+reserves that identity for explicit edits across both memory tiers.
+An explicit edit still needs the current revision. It does not reopen
+the record for automatic updates.
+
+Forgetting a fact also clears the summary because it may paraphrase
+that fact. The write-up checks protected IDs, names, aliases and literal
+copies of removed facts. A paraphrase under an unrelated identity can
+escape those checks. The protection log stays out of the write-up prompt.
+Git history and the log still retain data after a forget.
+
+Run `npm test -- --maxWorkers=2` for offline coverage, including store
+rollback, competing writes, SDK permissions and the MCP transport.
+
 ## Operational notes
 
 - The conversation API has no authentication; mentatd refuses a non-loopback
