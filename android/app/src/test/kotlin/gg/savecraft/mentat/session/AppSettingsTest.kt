@@ -180,6 +180,19 @@ class DeviceHttpTest {
     }
 
     @Test
+    fun sendsIntegerQualityIncludingZeroWithoutChangingConfidence() {
+        val server = FakeServer()
+        val client = WakeClient(server.http { FakeConnection(it, 200, win) })
+        for (quality in listOf(0, 89, 100)) {
+            assertTrue(client.claim(id, 0.75f, active = false, headset = false, quality = quality))
+            val json = JSONObject(server.requests.last().body())
+            assertEquals(5, json.length())
+            assertEquals(quality, json.get("quality"))
+            assertEquals(0.75, (json.get("confidence") as Number).toDouble(), 0.00001)
+        }
+    }
+
+    @Test
     fun onlyMatchingUnambiguousWinsWithHttp200AreAccepted() {
         val failures = listOf(
             200 to """{"id":"$id","won":false}""",
@@ -218,6 +231,9 @@ class DeviceHttpTest {
         val client = WakeClient(http)
         for (confidence in listOf(-0.1f, 1.01f, Float.NaN, Float.POSITIVE_INFINITY)) {
             assertFalse(client.claim(id, confidence, false, false))
+        }
+        for (quality in listOf(-1, 101)) {
+            assertFalse(client.claim(id, 0.5f, false, false, quality))
         }
         for (bad in listOf("", id.uppercase(), id.replace("-4", "-3"), id.replace("-9", "-0"), "$id\n")) {
             assertFalse(client.claim(bad, 0.5f, false, false))
