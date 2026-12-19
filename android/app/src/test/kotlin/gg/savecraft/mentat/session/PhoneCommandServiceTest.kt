@@ -1,6 +1,7 @@
 package gg.savecraft.mentat.session
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
@@ -34,6 +35,8 @@ import kotlinx.coroutines.runBlocking
 import java.time.Instant
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -157,6 +160,78 @@ class PhoneCommandServiceTest {
     }
 
     @Test
+    fun registeredStreamChecksDeviceLockForEveryActionOnTheSameConnection() = runBlocking {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val settings = AppSettings(application)
+        settings.saveTokenEndpointUrl("https://example.test")
+        settings.saveDeviceToken("a".repeat(64))
+        val stream = FakeCommandStream()
+        val launcher = RecordingIntentLauncher()
+        FakePhoneCommandService.stream = stream
+        FakePhoneCommandService.executor = testExecutor(launcher)
+        val service = Robolectric.buildService(FakePhoneCommandService::class.java).create().get()
+        val keyguard = Shadows.shadowOf(service.getSystemService(KeyguardManager::class.java))
+        keyguard.setIsDeviceLocked(false)
+        service.onStartCommand(Intent(), 0, 1)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(PhoneResult("open-id", "ok", "launched"), stream.result)
+
+        keyguard.setIsDeviceLocked(true)
+        val deadline = Instant.parse("2026-09-09T00:01:00Z")
+        val actions = listOf(
+            stream.command,
+            PhoneCommand.Sms("sms", "+15550100", "test", deadline),
+            PhoneCommand.Navigate("nav", "test", "test", "place", 0.0, 0.0, deadline),
+            PhoneCommand.Dial("dial", "+15550100", deadline),
+            PhoneCommand.Timer("timer", 3, null, deadline),
+            PhoneCommand.Alarm("alarm", 1, 30, null, deadline),
+            PhoneCommand.Location("loc", deadline),
+            PhoneCommand.Conversations("conversations", 1, deadline),
+            PhoneCommand.Messages("messages", "sms:1", 1, null, deadline),
+            PhoneCommand.Search("search", "test", 1, null, deadline),
+        )
+        for (action in actions) {
+            assertEquals(PhoneResult(requireNotNull(action.id), "error", "device locked"), stream.handle(action))
+        }
+        assertEquals(1, launcher.launchedUris.size)
+        keyguard.setIsDeviceLocked(false)
+        assertEquals("ok", stream.handle(stream.command).status)
+        assertEquals(2, launcher.launchedUris.size)
+        service.onDestroy()
+    }
+
+    @Test
+    fun enrollmentReplacesLegacyStreamAndPreventsItsHandlerExecutingAnyMoreCommands() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val settings = AppSettings(application)
+        settings.saveTokenEndpointUrl("https://example.test")
+        settings.saveDeviceToken("")
+        val legacy = FakeCommandStream()
+        val launcher = RecordingIntentLauncher()
+        FakePhoneCommandService.stream = legacy
+        FakePhoneCommandService.executor = testExecutor(launcher)
+        val service = Robolectric.buildService(FakePhoneCommandService::class.java).create().get()
+        Shadows.shadowOf(service.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(true)
+        service.onStartCommand(Intent(), 0, 1)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("ok", legacy.result?.status)
+        assertFalse(legacy.closed)
+
+        val registered = FakeCommandStream()
+        FakePhoneCommandService.stream = registered
+        settings.saveDeviceToken("b".repeat(64))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(legacy.closed)
+        assertEquals(PhoneResult("open-id", "error", "device locked"), registered.result)
+        assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            runBlocking { legacy.handle(legacy.command) }
+        }
+        assertEquals(1, launcher.launchedUris.size)
+        service.onDestroy()
+        assertTrue(registered.closed)
+    }
+
+    @Test
     fun productionExecutorUsesAndroidMessageStore() = runBlocking {
         val application = ApplicationProvider.getApplicationContext<Application>()
         Shadows.shadowOf(application).grantPermissions(android.Manifest.permission.READ_SMS)
@@ -205,6 +280,7 @@ class PhoneCommandServiceTest {
 
     class FakeCommandStream : CommandStream {
         var closed = false
+        lateinit var handle: suspend (PhoneCommand) -> PhoneResult
         var handlerInvoked = false
         var result: PhoneResult? = null
         var command: PhoneCommand = PhoneCommand.Open(
@@ -214,6 +290,7 @@ class PhoneCommandServiceTest {
         )
 
         override suspend fun run(handler: suspend (PhoneCommand) -> PhoneResult) {
+            handle = handler
             handlerInvoked = true
             result = handler(command)
         }

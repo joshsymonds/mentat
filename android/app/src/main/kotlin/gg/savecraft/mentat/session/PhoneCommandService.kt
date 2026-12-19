@@ -1,6 +1,7 @@
 package gg.savecraft.mentat.session
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,23 +15,28 @@ import gg.savecraft.mentat.R
 import gg.savecraft.mentat.core.CommandExecutor
 import gg.savecraft.mentat.core.CommandStream
 import gg.savecraft.mentat.core.HttpCommandStream
+import gg.savecraft.mentat.core.PhoneCommand
 import gg.savecraft.mentat.core.PhoneLocation
+import gg.savecraft.mentat.core.PhoneResult
 import gg.savecraft.mentat.core.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 open class PhoneCommandService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private lateinit var stream: CommandStream
+    private lateinit var endpoint: AppSettings.Endpoint
+    private var stream: CommandStream? = null
+    private var streamJob: Job? = null
     private lateinit var executor: CommandExecutor
     private var started = false
 
     override fun onCreate() {
         super.onCreate()
-        stream = commandStream()
         executor = commandExecutor()
     }
 
@@ -45,13 +51,7 @@ open class PhoneCommandService : Service() {
                 return START_NOT_STICKY
             }
             serviceScope.launch {
-                runCatching {
-                    stream.run { command -> executor.execute(command) }
-                }.onFailure { exception ->
-                    if (exception !is kotlinx.coroutines.CancellationException) {
-                        Log.e(TAG, "Phone command stream stopped", exception)
-                    }
-                }
+                AppSettings.changes.collect { revision -> connect(revision) }
             }
         }
         return START_STICKY
@@ -59,9 +59,43 @@ open class PhoneCommandService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun connect(revision: Long) {
+        streamJob?.cancel()
+        stream?.close()
+        endpoint = AppSettings(this).endpoint ?: return
+        val registered = endpoint.deviceToken != null
+        val connection = commandStream()
+        stream = connection
+        streamJob = serviceScope.launch {
+            try {
+                connection.run { command ->
+                    if (revision != AppSettings.changes.value) {
+                        throw CancellationException("Phone settings changed")
+                    }
+                    // The lock can change between any two commands on this stream.
+                    if (registered && command !== PhoneCommand.Ping && !deviceUnlocked()) {
+                        PhoneResult(requireNotNull(command.id), "error", "device locked")
+                    } else {
+                        executor.execute(command)
+                    }
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+                Log.e(TAG, "Phone command stream stopped")
+            }
+        }
+    }
+
+    private fun deviceUnlocked(): Boolean = try {
+        getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false
+    } catch (_: Exception) {
+        false
+    }
+
     override fun onDestroy() {
         try {
-            stream.close()
+            stream?.close()
         } finally {
             serviceScope.cancel()
             super.onDestroy()
@@ -69,7 +103,7 @@ open class PhoneCommandService : Service() {
     }
 
     protected open fun commandStream(): CommandStream =
-        HttpCommandStream(AppSettings(this).tokenEndpointUrl)
+        HttpCommandStream(endpoint.baseUrl, deviceToken = endpoint.deviceToken)
 
     protected open fun commandExecutor(): CommandExecutor =
         CommandExecutor(

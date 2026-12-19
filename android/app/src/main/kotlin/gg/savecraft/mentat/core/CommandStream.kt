@@ -2,7 +2,6 @@ package gg.savecraft.mentat.core
 
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -19,14 +18,23 @@ interface CommandStream {
     fun close()
 }
 
-class HttpCommandStream(
-    baseUrl: String,
-    private val connectTimeoutMillis: Int = DEFAULT_CONNECT_TIMEOUT_MILLIS,
-    private val readTimeoutMillis: Int = DEFAULT_READ_TIMEOUT_MILLIS,
-    private val backoffMillis: (attempt: Int) -> Long = ::defaultBackoffMillis,
+class HttpCommandStream internal constructor(
+    private val http: MentatHttp,
+    private val connectTimeoutMillis: Int,
+    private val readTimeoutMillis: Int,
+    private val backoffMillis: (attempt: Int) -> Long,
 ) : CommandStream {
-    private val commandsUrl = "${baseUrl.trimEnd('/')}/v1/phone/commands"
-    private val resultsUrl = "${baseUrl.trimEnd('/')}/v1/phone/results"
+    constructor(
+        baseUrl: String,
+        connectTimeoutMillis: Int = DEFAULT_CONNECT_TIMEOUT_MILLIS,
+        readTimeoutMillis: Int = DEFAULT_READ_TIMEOUT_MILLIS,
+        backoffMillis: (attempt: Int) -> Long = ::defaultBackoffMillis,
+        deviceToken: String? = null,
+    ) : this(MentatHttp(baseUrl, deviceToken), connectTimeoutMillis, readTimeoutMillis, backoffMillis)
+
+    init {
+        http.validate()
+    }
 
     @Volatile
     private var closed = false
@@ -53,11 +61,10 @@ class HttpCommandStream(
     }
 
     private suspend fun readConnection(handler: suspend (PhoneCommand) -> PhoneResult) {
-        val connection = URL(commandsUrl).openConnection() as HttpURLConnection
+        val connection = http.open("/v1/phone/commands", connectTimeoutMillis, readTimeoutMillis)
         activeConnection = connection
         try {
-            connection.connectTimeout = connectTimeoutMillis
-            connection.readTimeout = readTimeoutMillis
+            if (closed) return
             connection.requestMethod = "GET"
             connection.setRequestProperty("Accept", "application/x-ndjson")
             connection.setRequestProperty("X-Mentat-Phone", "1")
@@ -67,6 +74,7 @@ class HttpCommandStream(
             connection.inputStream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->
                     currentCoroutineContext().ensureActive()
+                    if (closed) return
                     val command = try {
                         PhoneCommand.parse(line)
                     } catch (_: Exception) {
@@ -76,6 +84,8 @@ class HttpCommandStream(
                         return@forEach
                     }
                     val result = handler(command)
+                    currentCoroutineContext().ensureActive()
+                    if (closed) return
                     postResult(result)
                 }
             }
@@ -88,16 +98,9 @@ class HttpCommandStream(
     }
 
     private fun postResult(result: PhoneResult) {
-        val connection = URL(resultsUrl).openConnection() as HttpURLConnection
+        val connection = http.open("/v1/phone/results", connectTimeoutMillis, connectTimeoutMillis)
         try {
-            connection.connectTimeout = connectTimeoutMillis
-            connection.readTimeout = connectTimeoutMillis
-            connection.requestMethod = "POST"
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/json")
-            val bytes = result.toJson().toString().toByteArray(Charsets.UTF_8)
-            connection.setFixedLengthStreamingMode(bytes.size)
-            connection.outputStream.use { it.write(bytes) }
+            connection.postJson(result.toJson().toString().toByteArray(Charsets.UTF_8))
             val responseCode = connection.responseCode
             if (responseCode !in 200..299) {
                 throw IOException("Result endpoint returned HTTP $responseCode")
