@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SESSION_PREFIX = "voice-"
+OWNER_NAMES = {"josh": "Josh", "justin": "Justin"}
 TURN_META = {"surface": "voice", "user": "josh"}
 TURN_EFFORT = "low"
 
@@ -378,6 +379,8 @@ def turn_request(
     effort: str = TURN_EFFORT,
     voice_mode: str = "normal",
     voice_language: str = "en",
+    *,
+    owner: str = "josh",
 ) -> dict[str, Any]:
     """Build one voice request for the conversation API."""
     return {
@@ -385,6 +388,7 @@ def turn_request(
         "text": text,
         "meta": {
             **TURN_META,
+            "user": owner,
             "voice_mode": voice_mode,
             "voice_language": voice_language,
         },
@@ -400,22 +404,29 @@ def split_persona(text: str) -> tuple[str, str]:
     return instructions.strip(), voice_card.strip()
 
 
+def owner_instructions(template: str, owner: str) -> str:
+    """Personalize only fixed worker instructions, before adding any call data."""
+    return template.replace("Josh", OWNER_NAMES[owner])
+
+
 def consult_envelope(
     persona_card: str,
     summary: str,
     last_turns: Iterable[tuple[str, str]],
     question: str,
+    *,
+    owner: str = "josh",
 ) -> str:
-    """Build a bounded backend prompt with voice, action, and ending rules."""
+    """Customize fixed rules before appending the summary, history and question."""
     sections = [
         CONSULT_FRAMING,
         persona_card,
-        "Backend rules:\n"
-        + CONSULT_SMS_RULE
-        + "\n"
-        + CONSULT_PLACE_FIND_RULE
-        + "\n"
-        + CONSULT_ENDING_RULE,
+        owner_instructions(
+            "Backend rules:\n" + "\n".join(
+                (CONSULT_SMS_RULE, CONSULT_PLACE_FIND_RULE, CONSULT_ENDING_RULE)
+            ),
+            owner,
+        ),
     ]
     if summary.strip():
         sections.append("Conversation so far:\n" + summary)
@@ -508,8 +519,10 @@ def call_context(
     attributes: Mapping[str, str],
     places: Mapping[str, Place],
     now: datetime,
+    *,
+    owner: str = "josh",
 ) -> str:
-    """One instruction paragraph describing Josh's situation as the call opens.
+    """One instruction paragraph describing the caller's situation as the call opens.
 
     ``now`` is aware and in the worker's zone, which stands in for home time.
     """
@@ -517,15 +530,16 @@ def call_context(
     if home is None:
         raise ValueError("call_context needs an aware datetime")
     zone = call_timezone(attributes, home)
+    name = OWNER_NAMES[owner]
     local = now.astimezone(zone)
     clock = local.strftime("%I:%M %p").lstrip("0").lower()
     lines = [f"It's {local.strftime('%A')} {_part_of_day(local.hour)}, {clock}."]
     if local.utcoffset() != now.astimezone(home).utcoffset():
         city = str(zone).rsplit("/", 1)[-1].replace("_", " ")
-        lines.append(f"Josh's phone is on {city} time, not home time, so he's probably traveling.")
+        lines.append(f"{name}'s phone is on {city} time, not home time, so he's probably traveling.")
     if (place := nearest_place(attributes, places)) is not None:
-        lines.append(f"Josh is at {place}.")
+        lines.append(f"{name} is at {place}.")
     if attributes.get(ATTR_DRIVING) == "true":
-        lines.append("Josh is driving.")
+        lines.append(f"{name} is driving.")
     return "Call context at the start of this call: " + " ".join(lines)
 

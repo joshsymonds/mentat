@@ -11,6 +11,7 @@ import sys
 import time
 import wave
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -38,12 +39,15 @@ from preconnect import PreConnectRoomIO
 from profiles import SpeechSettings, english_settings, load_persona, phone
 from request import (
     END_CONVERSATION_TOOL,
+    OWNER_NAMES,
     PRIVATE_CONTEXT_ENV,
+    SESSION_PREFIX,
     EndingPolicy,
     PrivateContext,
     call_context,
     consult_envelope,
     load_private_context,
+    owner_instructions,
     recent_turns,
     run_close_sequence,
     turn_request,
@@ -56,6 +60,8 @@ logger = logging.getLogger("mentat.voice")
 
 DEFAULT_MENTAT_URL = "http://127.0.0.1:8484"
 TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=600)
+WORKER_TURN_TIMEOUT = aiohttp.ClientTimeout(total=600, connect=10)
+IDENTITY_TIMEOUT = aiohttp.ClientTimeout(total=3)
 TURN_CONTINUATION_WINDOW = 3.0
 CONSULT_FAILED = "I couldn't complete that request with Mentat. Please try again."
 HERE = Path(__file__).parent
@@ -71,6 +77,86 @@ STT_STALL_TIMEOUT = 4.0
 STT_STALL_REPLY = "Sorry, I missed that. Could you say it again?"
 SEND_SMS_TOOL = "mcp__mentat__send_sms"
 SET_VOICE_MODE_TOOL = "mcp__mentat__set_voice_mode"
+
+
+@dataclass(frozen=True, repr=False)
+class WorkerCall:
+    """Daemon registration for one job. Only the daemon authorizes tools."""
+
+    room: str
+    origin: str
+    key: str
+    owner: str
+    wake: bool
+
+    @property
+    def allow_private(self) -> bool:
+        """Only manually opened Josh calls use his private data and eval files."""
+        return self.owner == "josh" and not self.wake
+
+    def post_options(self) -> dict[str, Any]:
+        return {"headers": {"X-Mentat-Worker": self.key}, "allow_redirects": False}
+
+
+def _registration(body: bytes) -> tuple[str, bool]:
+    """Accept exactly one owner and one boolean wake flag."""
+    def unique_fields(fields: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(fields)
+        if len(fields) != 2 or result.keys() != {"owner", "wake"}:
+            raise ValueError("invalid registration fields")
+        return result
+
+    data = json.loads(body, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data["owner"], str)
+        or data["owner"] not in OWNER_NAMES
+        or not isinstance(data["wake"], bool)
+    ):
+        raise ValueError("invalid registration")
+    return data["owner"], data["wake"]
+
+
+def _worker_key(path: Path) -> str:
+    if not path.is_file():
+        raise ValueError("missing worker credential")
+    with path.open("rb") as source:
+        data = source.read(66)
+    if not re.fullmatch(rb"[0-9a-f]{64}\n?", data):
+        raise ValueError("invalid worker credential")
+    return data[:64].decode("ascii")
+
+
+async def resolve_worker_call(room: str, key_file: str) -> WorkerCall:
+    """Resolve a minted Android room before opening any media or private context."""
+    if not re.fullmatch(
+        r"android-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        room,
+    ):
+        raise ValueError("invalid voice room")
+    url = os.environ.get("MENTAT_URL", DEFAULT_MENTAT_URL)
+    origin = re.fullmatch(r"https?://127\.0\.0\.1(?::([0-9]{1,5}))?/?", url)
+    if not origin or (origin[1] and not 1 <= int(origin[1]) <= 65535):
+        raise ValueError("invalid worker origin")
+    url = url.removesuffix("/")
+    key = _worker_key(Path(key_file))
+    async with aiohttp.ClientSession(timeout=IDENTITY_TIMEOUT) as http:
+        async with http.post(
+            f"{url}/v1/voice/identity",
+            json={"session_id": SESSION_PREFIX + room},
+            headers={"X-Mentat-Worker": key},
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200 or response.content_type != "application/json":
+                raise ValueError("registration unavailable")
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(1024):
+                body.extend(chunk)
+                if len(body) > 1024:
+                    raise ValueError("oversized registration")
+
+    owner, wake = _registration(bytes(body))
+    return WorkerCall(room, url, key, owner, wake)
 
 
 def is_sms_request(text: str) -> bool:
@@ -491,11 +577,13 @@ class FrontAgent(Agent):
         tts_provider: Any,
         default_voice: str,
         voice_resolver: VoiceResolver,
+        worker_call: WorkerCall | None = None,
     ) -> None:
         super().__init__(instructions=instructions)
         self._voice_card = voice_card
-        self._room_name = room_name
-        self._mentat_url = mentat_url
+        self._worker_call = worker_call
+        self._room_name = worker_call.room if worker_call else room_name
+        self._mentat_url = worker_call.origin if worker_call else mentat_url
         self._background = background
         self._ending_policy = ending_policy
         self._ending_changed = ending_changed
@@ -507,13 +595,14 @@ class FrontAgent(Agent):
         self._voice_language = "en"
         self._voice_id = default_voice
         self._voice_mode_note: str | None = None
-        self._voice_trace_enabled = bool(os.environ.get("MENTAT_EVAL_VOICE_LOG"))
+        allow_private = worker_call is None or worker_call.allow_private
+        self._voice_trace_enabled = allow_private and bool(os.environ.get("MENTAT_EVAL_VOICE_LOG"))
         self._traced_voices: dict[str, str] | None = {} if self._voice_trace_enabled else None
         self._voice_reply_number = 0
         self._last_speech: SpeechHandle | None = None
-        input_audio_dir = os.environ.get("MENTAT_VOICE_INPUT_RECORD_DIR")
+        input_audio_dir = os.environ.get("MENTAT_VOICE_INPUT_RECORD_DIR") if allow_private else None
         self._input_audio = (
-            InputAudioRecorder(room_name, input_audio_dir) if input_audio_dir else None
+            InputAudioRecorder(self._room_name, input_audio_dir) if input_audio_dir else None
         )
         self._scribe_commits = scribe_commits
         self._sms_consent = False
@@ -602,7 +691,10 @@ class FrontAgent(Agent):
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("delegation turn failed")
+            if getattr(self, "_worker_call", None):
+                logger.error("delegation turn failed")
+            else:
+                logger.exception("delegation turn failed")
 
     async def _speak_turn(self, question: str, chat_ctx: Any) -> None:
         """Ask mentatd for this turn and speak its streamed text verbatim."""
@@ -963,17 +1055,18 @@ class FrontAgent(Agent):
         self._ending_policy.set_interpreter_mode(
             mode == "interpreter", time.monotonic()
         )
-        if self._traced_voices is not None and voice_id != self._default_voice:
-            self._traced_voices[language] = voice_id
-        write_voice_trace(
-            self._room_name,
-            "mode",
-            mode=mode,
-            language=language,
-            voice_id=voice_id,
-            lookup_ms=lookup_ms,
-            selection=selection,
-        )
+        if self._traced_voices is not None:
+            if voice_id != self._default_voice:
+                self._traced_voices[language] = voice_id
+            write_voice_trace(
+                self._room_name,
+                "mode",
+                mode=mode,
+                language=language,
+                voice_id=voice_id,
+                lookup_ms=lookup_ms,
+                selection=selection,
+            )
         return True
 
     async def _backend_text(
@@ -1000,16 +1093,20 @@ class FrontAgent(Agent):
                 "The last utterance was interrupted before any words were "
                 "confirmed played. Do not assume the user heard it."
             )
+        call = getattr(self, "_worker_call", None)
+        owner_options = {"owner": call.owner} if call else {}
         envelope = consult_envelope(
             self._voice_card,
             summary=summary,
             last_turns=recent_turns(chat_ctx.items),
             question=question,
+            **owner_options,
         )
         if self._voice_mode_note:
             envelope += "\n\n" + self._voice_mode_note
             self._voice_mode_note = None
-        write_turn_marker(self._room_name, turn_id)
+        if call is None or call.allow_private:
+            write_turn_marker(self._room_name, turn_id)
         turn = TurnStream()
         pending_sms_text: list[str | None] = []
         sms_buffer = SmsCommentaryBuffer(pending_sms_text.append) if sms_mode else None
@@ -1024,8 +1121,9 @@ class FrontAgent(Agent):
                 logger.info("delegation %s first commentary", turn_id)
                 commentary_logged = True
 
+        timeout = WORKER_TURN_TIMEOUT if call else TIMEOUT
         try:
-            async with aiohttp.ClientSession(timeout=TIMEOUT) as http:
+            async with aiohttp.ClientSession(timeout=timeout) as http:
                 async with http.post(
                     f"{self._mentat_url}/v1/conversation",
                     json=turn_request(
@@ -1033,7 +1131,9 @@ class FrontAgent(Agent):
                         envelope,
                         voice_mode=self._voice_mode,
                         voice_language=self._voice_language,
+                        **owner_options,
                     ),
+                    **(call.post_options() if call else {}),
                 ) as response:
                     if response.status != 200:
                         raise TurnError(f"daemon answered HTTP {response.status}")
@@ -1068,12 +1168,13 @@ class FrontAgent(Agent):
                                     sms_buffer.tool_result(item.name, is_error=item.is_error)
                                 if item.name == SEND_SMS_TOOL:
                                     self._sms_consent = False
-                                logger.info(
-                                    "delegation %s: tool %s%s",
-                                    turn_id,
-                                    item.name,
-                                    " failed" if item.is_error else "",
-                                )
+                                if call is None:
+                                    logger.info(
+                                        "delegation %s: tool %s%s",
+                                        turn_id,
+                                        item.name,
+                                        " failed" if item.is_error else "",
+                                    )
                                 if item.name == END_CONVERSATION_TOOL and not item.is_error:
                                     end_tool_succeeded = True
                                 if item.name == END_CONVERSATION_TOOL:
@@ -1107,7 +1208,8 @@ class FrontAgent(Agent):
         except asyncio.CancelledError:
             raise
         except (TurnError, aiohttp.ClientError, TimeoutError) as error:
-            logger.warning("delegation %s failed: %s", turn_id, error)
+            detail = type(error).__name__ if call else error
+            logger.warning("delegation %s failed: %s", turn_id, detail)
             yield CONSULT_FAILED
             return
         self._ending_policy.turn_done(time.monotonic())
@@ -1156,6 +1258,9 @@ def log_turn_metrics(session: AgentSession) -> None:
 def prewarm(proc: agents.JobProcess) -> None:
     """Load process-shared voice state before a room is assigned."""
     proc.userdata["vad"] = silero.VAD.load()
+    if "MENTAT_WORKER_KEY_FILE" in os.environ:
+        # Multi-owner workers must resolve the job before reading Josh's context.
+        return
     private = load_private_context(os.environ.get(PRIVATE_CONTEXT_ENV))
     proc.userdata["private"] = private
     logger.info(
@@ -1210,13 +1315,30 @@ async def entrypoint(ctx: JobContext) -> None:
     if not phone_job(ctx.job.room.name, sys.argv[1:]):
         ctx.shutdown(reason="unsupported voice room")
         return
+    call = None
+    if "MENTAT_WORKER_KEY_FILE" in os.environ:
+        try:
+            call = await resolve_worker_call(ctx.job.room.name, os.environ["MENTAT_WORKER_KEY_FILE"])
+        except Exception:
+            # Errors can include request headers, response text or file paths.
+            ctx.shutdown(reason="voice registration unavailable")
+            return
+    allow_private = call is None or call.allow_private
     scribe_commits = ScribeCommitController()
+    if call is not None:
+        # LiveKit assigns one job per JobProcess. Replace any prewarm value
+        # before constructing STT and keep the selected context local afterwards.
+        ctx.proc.userdata["private"] = (
+            load_private_context(os.environ.get(PRIVATE_CONTEXT_ENV))
+            if allow_private else PrivateContext()
+        )
     scribe_commits.start()
     speech = phone().speech
     stt = build_stt(
         os.environ["ELEVENLABS_API_KEY"], ctx.proc.userdata["private"].keyterms, scribe_commits,
         speech=speech,
     )
+    private = ctx.proc.userdata.pop("private") if call else ctx.proc.userdata["private"]
     default_voice = speech.voice_id
     tts_provider = elevenlabs.TTS(
         model=speech.tts_model,
@@ -1236,6 +1358,8 @@ async def entrypoint(ctx: JobContext) -> None:
         use_tts_aligned_transcript=False,
     )
     record_dir = os.environ.get("MENTAT_VOICE_INPUT_RECORD_DIR")
+    if not allow_private:
+        record_dir = None
     voice_room_io = PreConnectRoomIO(
         agent_session=session,
         room=ctx.room,
@@ -1269,14 +1393,21 @@ async def entrypoint(ctx: JobContext) -> None:
     await voice_room_io.start()
     playback = enable_early_captions(session.output)
     await ctx.connect()
+    if call and call.room != ctx.room.name:
+        await scribe_commits.aclose()
+        ctx.shutdown(reason="voice room mismatch")
+        return
     instructions, voice_card = load_persona()
-    private: PrivateContext = ctx.proc.userdata["private"]
+    owner = call.owner if call else "josh"
+    instructions = owner_instructions(instructions, owner)
+    voice_card = owner_instructions(voice_card, owner)
     instructions = with_private_context(instructions, private)
     # The caller's token carries call context, which the voice agent keeps for
     # the call before the first turn is handled.
     caller = await ctx.wait_for_participant()
-    context = call_context(caller.attributes, private.places, datetime.now().astimezone())
-    logger.info("%s (attributes: %s)", context, sorted(caller.attributes))
+    context = call_context(caller.attributes, private.places, datetime.now().astimezone(), owner=owner)
+    if call is None:
+        logger.info("%s (attributes: %s)", context, sorted(caller.attributes))
     instructions += "\n\n" + context
     ending_policy = EndingPolicy()
 
@@ -1377,6 +1508,7 @@ async def entrypoint(ctx: JobContext) -> None:
         tts_provider=tts_provider,
         default_voice=default_voice,
         voice_resolver=voice_resolver,
+        worker_call=call,
     )
 
     @session.on("user_input_transcribed")
@@ -1404,7 +1536,10 @@ async def entrypoint(ctx: JobContext) -> None:
         )
         _rearm_timer()
 
-    await session.start(agent=agent)
+    if allow_private:
+        await session.start(agent=agent)
+    else:
+        await session.start(agent=agent, record=False)
 
 
 def voice_worker_load(worker: agents.AgentServer) -> float:
@@ -1413,6 +1548,318 @@ def voice_worker_load(worker: agents.AgentServer) -> float:
     # load shedding protects it from additional concurrent calls.
     load = WorkerOptions.load_fnc(worker)
     return load if worker.active_jobs else 0.0
+
+
+def load_tests(loader: Any, tests: Any, pattern: str | None) -> Any:
+    """Run offline worker integration tests with ``python -m unittest agent`` in voice/.
+
+    Only unittest calls this hook. Worker startup imports no test dependencies.
+    """
+    import tempfile
+    import unittest
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock, patch
+
+    from request import Place
+
+    worker = sys.modules[__name__]
+    ROOM = "android-01234567-89ab-4cde-8fab-0123456789ab"
+    ORIGIN = "https://127.0.0.1:8484"
+    KEY = "abcdef01" * 8
+    TURN = b'{"kind":"text_delta","text":"Test reply."}\n{"kind":"done"}\n'
+
+    class DaemonResponse:
+        def __init__(self, body, status=200, content_type="application/json"):
+            self.status = status
+            self.content_type = content_type
+            self.body = body
+            self.content = self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def iter_chunked(self, size):
+            size = min(size, 17)
+            for offset in range(0, len(self.body), size):
+                yield self.body[offset:offset + size]
+
+        def iter_any(self):
+            return self.iter_chunked(17)
+
+    class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
+        """Exercise the real phone job and backend requests with simulated I/O."""
+
+        def setUp(self):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            self.key = root / "worker"
+            self.key.write_bytes((KEY + "\n").encode())
+            self.enterContext(patch.dict(os.environ, {
+                "MENTAT_URL": ORIGIN + "/",
+                "MENTAT_WORKER_KEY_FILE": str(self.key),
+                "MENTAT_VOICE_PRIVATE": str(root / "private"),
+                "MENTAT_VOICE_INPUT_RECORD_DIR": str(root),
+                "MENTAT_EVAL_DELEGATION_LOG": str(root / "turns"),
+                "MENTAT_EVAL_VOICE_LOG": str(root / "traces"),
+                "ELEVENLABS_API_KEY": "synthetic",
+            }, clear=True))
+            self.enterContext(patch.object(sys, "argv", ["agent.py", "start"]))
+            self.client = self.enterContext(patch.object(aiohttp, "ClientSession"))
+            # ClientSession.post returns an async context manager synchronously.
+            self.post = Mock()
+            self.client.return_value.__aenter__.return_value = SimpleNamespace(post=self.post)
+            self.load = self.enterContext(patch.object(worker, "load_private_context"))
+            self.load.return_value = PrivateContext(
+                about="ABOUT_SENTINEL", keyterms=("BIAS_SENTINEL",),
+                pronunciations={"One": "SOUND_SENTINEL"},
+                places={"PLACE_SENTINEL": Place(lat=1, lng=2, radius_m=50)},
+            )
+            self.enterContext(patch.object(silero.VAD, "load"))
+            self.enterContext(patch.object(elevenlabs, "TTS"))
+            self.enterContext(patch.object(tts, "StreamAdapter"))
+            for name in ("TurnDetector", "VoiceResolver", "enable_early_captions"):
+                self.enterContext(patch.object(worker, name))
+            self.commits = self.enterContext(patch.object(worker, "ScribeCommitController"))
+            self.commits.return_value.aclose = AsyncMock()
+            self.stt = self.enterContext(patch.object(worker, "CommitSTT"))
+            self.io = self.enterContext(patch.object(worker, "PreConnectRoomIO"))
+            self.io.return_value.start = AsyncMock()
+            background = self.enterContext(patch.object(worker, "BackgroundAudioPlayer"))
+            background.return_value.start = AsyncMock()
+            self.session = self.enterContext(patch.object(worker, "AgentSession")).return_value
+            self.session.start = AsyncMock()
+            self.proc = SimpleNamespace(userdata={"vad": object()})
+
+        def job(self, room=ROOM):
+            # Caller-supplied identity and attributes must never select a profile.
+            caller = SimpleNamespace(identity="josh", attributes={
+                "mentat.owner": "josh", "wake": "false", "CLIENT_SENTINEL": "spoof",
+                "mentat.location": '{"lat":1,"lng":2}', "mentat.driving": "true",
+            })
+            return SimpleNamespace(
+                proc=self.proc, job=SimpleNamespace(room=SimpleNamespace(name=room)),
+                room=SimpleNamespace(name=room), shutdown=Mock(), add_shutdown_callback=Mock(),
+                connect=AsyncMock(), wait_for_participant=AsyncMock(return_value=caller),
+            )
+
+        async def denied(self, room=ROOM):
+            ctx = self.job(room)
+            with self.assertNoLogs(logger, level="DEBUG"):
+                await entrypoint(ctx)
+            ctx.shutdown.assert_called_once_with(reason="voice registration unavailable")
+            ctx.connect.assert_not_awaited()
+            self.load.assert_not_called()
+            self.commits.assert_not_called()
+            self.stt.assert_not_called()
+            self.io.assert_not_called()
+            self.session.start.assert_not_awaited()
+
+        async def test_rejects_malformed_room_origin_and_key_before_http(self):
+            for room in ("android-call", ROOM.upper().replace("ANDROID", "android"),
+                         ROOM.replace("-4cde", "-1cde"), ROOM.replace("-8fab", "-cfab"),
+                         ROOM + "\n", ROOM + "-josh"):
+                with self.subTest(room=room):
+                    await self.denied(room)
+            for url in ("", "https://example.invalid", "http://127.0.0.2", "http://127.0.0.1.example",
+                        "http://127.0.0.1@other", "http://user@127.0.0.1", "ftp://127.0.0.1",
+                        "https://127.0.0.1:0", "http://127.0.0.1:65536", ORIGIN + "/path",
+                        ORIGIN + "?query", ORIGIN + "#fragment", ORIGIN + "\n"):
+                with self.subTest(url=url), patch.dict(os.environ, MENTAT_URL=url):
+                    await self.denied()
+            for data in (b"", KEY.upper().encode(), b"a" * 63, b"1" * 65, b"x" * 64,
+                         b"a" * 64 + b" ", b"f" * 64 + b"\r\n", b"a" * 64 + b"\n\n"):
+                with self.subTest(data=data):
+                    self.key.write_bytes(data)
+                    await self.denied()
+            self.key.unlink()
+            await self.denied()
+            os.environ["MENTAT_WORKER_KEY_FILE"] = ""
+            await self.denied()
+            self.client.assert_not_called()
+
+        async def test_no_fallback_on_lookup_error_or_ambiguous_registration(self):
+            self.key.write_bytes(KEY.encode())
+            del os.environ["MENTAT_URL"]
+            good = b'{"owner":"josh","wake":false}'
+            for reply in (
+                TimeoutError(KEY), aiohttp.ClientError(KEY),
+                DaemonResponse(good, 307), DaemonResponse(good, 401), DaemonResponse(good, 500),
+                DaemonResponse(good, content_type="text/plain"), DaemonResponse(good + b" " * 1024),
+                DaemonResponse(b"invalid"), DaemonResponse(b"[]"), DaemonResponse(b'{"owner":"josh"}'),
+                DaemonResponse(b'{"owner":"other","wake":false}'), DaemonResponse(b'{"owner":"josh","wake":0}'),
+                DaemonResponse(b'{"owner":"josh","wake":"false"}'),
+                DaemonResponse(b'{"owner":"justin","owner":"josh","wake":false}'),
+                DaemonResponse(b'{"owner":"josh","wake":false,"token":"unexpected"}'),
+            ):
+                with self.subTest(reply=reply):
+                    self.post.reset_mock()
+                    self.post.side_effect = [reply]
+                    await self.denied()
+                    self.post.assert_called_once_with(
+                        DEFAULT_MENTAT_URL + "/v1/voice/identity",
+                        json={"session_id": "voice-" + ROOM},
+                        headers={"X-Mentat-Worker": KEY}, allow_redirects=False,
+                    )
+            self.post.side_effect = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await entrypoint(self.job())
+
+        async def start_call(self, owner, wake):
+            self.post.reset_mock()
+            self.session.start.reset_mock()
+            self.post.side_effect = [
+                DaemonResponse(json.dumps({"owner": owner, "wake": wake}).encode()),
+                DaemonResponse(TURN), DaemonResponse(TURN),
+            ]
+            ctx = self.job()
+            await entrypoint(ctx)
+            ctx.shutdown.assert_not_called()
+            self.post.assert_called_once_with(
+                ORIGIN + "/v1/voice/identity", json={"session_id": "voice-" + ROOM},
+                headers={"X-Mentat-Worker": KEY}, allow_redirects=False,
+            )
+            timeout = self.client.call_args.kwargs["timeout"].total
+            self.assertTrue(0 < timeout <= 5)
+            self.session.start.assert_awaited_once()
+            return self.session.start.await_args.kwargs["agent"]
+
+        async def test_profiles_recording_and_consult_are_job_local(self):
+            prewarm(self.proc)
+            self.load.assert_not_called()
+            self.assertNotIn("private", self.proc.userdata)
+            # Even a stale prewarm entry must never supply another call's context.
+            self.proc.userdata["private"] = self.load.return_value
+            for owner, wake in (("josh", False), ("justin", False), ("josh", True), ("justin", True)):
+                with self.subTest(owner=owner, wake=wake), self.assertLogs(logger, "DEBUG") as logs:
+                    self.load.reset_mock()
+                    front = await self.start_call(owner, wake)
+                    self.assertNotIn(KEY, repr(front._worker_call))
+                    self.assertNotIn("private", self.proc.userdata)
+                    private = owner == "josh" and not wake
+                    self.assertEqual(self.load.call_count, int(private))
+                    self.assertEqual(self.stt.call_args.kwargs["keyterms"], ["BIAS_SENTINEL"] if private else [])
+                    self.assertEqual(self.io.call_args.kwargs["record_dir"], self.key.parent if private else None)
+                    self.assertEqual(front._input_audio is not None, private)
+                    self.assertEqual(front._voice_trace_enabled, private)
+                    if private:
+                        self.session.start.assert_awaited_once_with(agent=front)
+                    else:
+                        self.session.start.assert_awaited_once_with(agent=front, record=False)
+                    for sentinel in ("ABOUT_SENTINEL", "SOUND_SENTINEL", "PLACE_SENTINEL"):
+                        self.assertEqual(sentinel in front.instructions, private)
+                    name = owner.title()
+                    self.assertIn(f"When {name} interrupts", front.instructions)
+                    self.assertIn(f"{name} is driving.", front.instructions)
+                    self.assertIn(f"knows {name} well", front._voice_card)
+                    history = "Josh's note about Justin.\nQuestion:\nJosh"
+                    question = "Ask Josh about Josh's project and Joshua."
+                    chat = SimpleNamespace(items=[
+                        SimpleNamespace(type="message", role="user", text_content=history),
+                        SimpleNamespace(type="message", role="assistant", text_content="Josh replied."),
+                    ])
+                    with patch.object(worker, "write_turn_marker") as marker, \
+                            patch.object(worker, "write_voice_trace") as trace, \
+                            patch.object(FrontAgent, "session", self.session):
+                        mode = '{"voice_mode":{"mode":"normal","language":"en"}}'
+                        self.assertTrue(await front._apply_voice_mode(mode))
+                        self.assertEqual(trace.call_count, int(private))
+                        for _ in range(2):
+                            reply = [s async for s in front._backend_text(question, "turn", chat)]
+                            self.assertEqual(reply, ["Test reply."])
+                        self.assertEqual(marker.call_count, 2 if private else 0)
+                    self.assertEqual(self.post.call_count, 3)
+                    self.assertTrue(0 < self.client.call_args.kwargs["timeout"].total <= 600)
+                    for post in self.post.call_args_list[1:]:
+                        self.assertEqual(post.args, (ORIGIN + "/v1/conversation",))
+                        self.assertEqual(post.kwargs["headers"], {"X-Mentat-Worker": KEY})
+                        self.assertIs(post.kwargs["allow_redirects"], False)
+                        payload = post.kwargs["json"]
+                        self.assertEqual(payload["session_id"], "voice-" + ROOM)
+                        self.assertEqual(payload["meta"], {
+                            "surface": "voice", "user": owner, "voice_mode": "normal", "voice_language": "en",
+                        })
+                        rules, recent = payload["text"].split("Recent conversation:\n")
+                        self.assertIn(f"If {name} corrects", rules)
+                        self.assertIn(f"{name}'s explicit navigation", rules)
+                        self.assertIn(f"When {name} signs off", rules)
+                        self.assertEqual(recent, f"user: {history}\nassistant: Josh replied.\n\nQuestion:\n{question}")
+                        if owner == "justin":
+                            self.assertNotIn("Josh", front.instructions + rules)
+                        for value in (KEY, "CLIENT_SENTINEL", "X-Mentat-Worker"):
+                            self.assertNotIn(value, front.instructions + json.dumps(payload))
+                    for value in (KEY, "SENTINEL", ROOM, "Josh", "Justin", owner):
+                        self.assertNotIn(value, str(logs.output))
+
+        async def test_conversation_errors_and_redirects_are_not_logged_or_retried(self):
+            front = await self.start_call("justin", False)
+            error = json.dumps({"kind": "error", "message": KEY + " justin"}) + "\n"
+            self.post.side_effect = [
+                DaemonResponse(TURN, 307), DaemonResponse(error.encode()), aiohttp.ClientError(KEY),
+            ]
+            with self.assertLogs(logger, "WARNING") as logs:
+                for _ in range(3):
+                    result = [s async for s in front._backend_text("ask", "turn", SimpleNamespace(items=[]))]
+                    self.assertEqual(result, [CONSULT_FAILED])
+            self.assertEqual(self.post.call_count, 4)
+            self.assertNotIn(KEY, str(logs.output))
+            self.assertNotIn("justin", str(logs.output))
+
+        async def test_registration_is_bound_to_the_original_room_and_origin(self):
+            self.post.return_value = DaemonResponse(b'{"owner":"justin","wake":false}')
+            ctx = self.job()
+            ctx.room.name = ROOM[:-1] + "c"
+            await entrypoint(ctx)
+            ctx.shutdown.assert_called_once_with(reason="voice room mismatch")
+            self.session.start.assert_not_awaited()
+
+            ctx = self.job()
+            ctx.connect.side_effect = lambda: os.environ.update(MENTAT_URL="https://other.invalid")
+            await entrypoint(ctx)
+            front = self.session.start.await_args.kwargs["agent"]
+            self.post.return_value = DaemonResponse(TURN)
+            reply = [s async for s in front._backend_text("ask", "turn", SimpleNamespace(items=[]))]
+            self.assertEqual(reply, ["Test reply."])
+            self.assertEqual(self.post.call_args.args, (ORIGIN + "/v1/conversation",))
+
+        async def test_unconfigured_worker_keeps_legacy_room_and_request(self):
+            del os.environ["MENTAT_WORKER_KEY_FILE"]
+            os.environ["MENTAT_URL"] = "http://legacy.invalid"
+            prewarm(self.proc)
+            self.load.assert_called_once()
+            await entrypoint(self.job("android-fixture"))
+            self.post.assert_not_called()
+            front = self.session.start.await_args.kwargs["agent"]
+            self.session.start.assert_awaited_once_with(agent=front)
+            self.assertIn("ABOUT_SENTINEL", front.instructions)
+            self.assertIsNotNone(front._input_audio)
+            self.post.return_value = DaemonResponse(TURN)
+            result = [s async for s in front._backend_text("ask", "turn", SimpleNamespace(items=[]))]
+            self.assertEqual(result, ["Test reply."])
+            payload = self.post.call_args.kwargs["json"]
+            self.post.assert_called_once_with("http://legacy.invalid/v1/conversation", json=payload)
+            self.assertEqual(payload["session_id"], "voice-android-fixture")
+            self.assertEqual(payload["meta"]["user"], "josh")
+
+        def test_owner_changes_only_fixed_instructions(self):
+            card = owner_instructions("Speak to Josh.", "justin")
+            prompt = consult_envelope(
+                card, "Josh called.", [("user", "Josh's note")],
+                "Ask Josh about Joshua.", owner="justin",
+            )
+            rules, history = prompt.split("Conversation so far:\n")
+            self.assertIn("Speak to Justin.", rules)
+            self.assertIn("When Justin signs off", rules)
+            self.assertNotIn("Josh", rules)
+            self.assertEqual(
+                history,
+                "Josh called.\n\nRecent conversation:\nuser: Josh's note"
+                "\n\nQuestion:\nAsk Josh about Joshua.",
+            )
+
+    tests.addTests(loader.loadTestsFromTestCase(WorkerIdentityTests))
+    return tests
 
 
 if __name__ == "__main__":
