@@ -11,6 +11,7 @@ import sys
 import time
 import wave
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -56,6 +57,11 @@ from request import (
 from stream import ToolResult, ToolStart, TurnDone, TurnError, TurnFailure, TurnStream
 from voices import VoiceResolver
 
+if __package__:
+    from .voice_history import history
+else:
+    from voice_history import history
+
 logger = logging.getLogger("mentat.voice")
 
 DEFAULT_MENTAT_URL = "http://127.0.0.1:8484"
@@ -77,6 +83,7 @@ STT_STALL_TIMEOUT = 4.0
 STT_STALL_REPLY = "Sorry, I missed that. Could you say it again?"
 SEND_SMS_TOOL = "mcp__mentat__send_sms"
 SET_VOICE_MODE_TOOL = "mcp__mentat__set_voice_mode"
+HISTORY_SEGMENT_CHARS = 4096
 
 
 @dataclass(frozen=True, repr=False)
@@ -576,6 +583,82 @@ class CommitSTT(elevenlabs.STT):
         return stream
 
 
+@dataclass(repr=False)
+class _SpeechHistory:
+    """One say() handle. Only accumulate text pulled by the synthesis node."""
+
+    session: str
+    model: str
+    turn: str
+    index: int
+    language: str
+    text: str = ""
+    truncated: bool = False
+    failed: bool = False
+
+    async def capture(self, source: AsyncIterable[str]) -> AsyncGenerator[str, None]:
+        async for chunk in source:
+            remaining = HISTORY_SEGMENT_CHARS - len(self.text)
+            self.text += chunk[:remaining]
+            if len(chunk) > remaining:
+                self.truncated = True
+            yield chunk
+
+    async def observe(self, audio: AsyncGenerator[Any, None]) -> AsyncGenerator[Any, None]:
+        # A synthesis exception need not be propagated to SpeechHandle.exception().
+        try:
+            async with aclosing(audio):
+                async for frame in audio:
+                    yield frame
+        except Exception:
+            self.failed = True
+            raise
+
+    def finish(self, event: str) -> None:
+        fields = dict(turn=self.turn, model=self.model, language=self.language, index=self.index)
+        if self.text:
+            history(
+                self.session, "tts.input", text=self.text,
+                outcome="truncated" if self.truncated else "", **fields,
+            )
+        history(self.session, event, **fields)
+
+
+class _PhoneHistory:
+    def __init__(self, call: WorkerCall, speech: SpeechSettings) -> None:
+        self.session = SESSION_PREFIX + call.room
+        self.stt_model = speech.stt_model
+        self.tts_model = speech.tts_model
+        self.segments: dict[SpeechHandle, _SpeechHistory] = {}
+
+    def transcribed(self, event: Any) -> None:
+        # Late results still belong to the session. Never guess a backend turn.
+        language = getattr(event, "language", None)
+        if not isinstance(language, str) or not re.fullmatch(
+            r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language
+        ):
+            language = ""
+        history(
+            self.session, "stt.final" if event.is_final else "stt.partial",
+            text=event.transcript, model=self.stt_model, language=language,
+        )
+
+    def track(
+        self, handle: SpeechHandle, *, language: str, turn: str = "", index: int = 0
+    ) -> None:
+        self.segments[handle] = _SpeechHistory(self.session, self.tts_model, turn, index, language)
+        handle.add_done_callback(self._playout_done)
+
+    def _playout_done(self, handle: SpeechHandle) -> None:
+        segment = self.segments.pop(handle)
+        if handle.exception() is not None or segment.failed:
+            segment.finish("tts.error")
+        elif handle.interrupted:
+            segment.finish("tts.interrupted")
+        else:
+            segment.finish("tts.done")
+
+
 class FrontAgent(Agent):
     """A text-only front that streams every user turn through mentatd."""
 
@@ -595,10 +678,19 @@ class FrontAgent(Agent):
         default_voice: str,
         voice_resolver: VoiceResolver,
         worker_call: WorkerCall | None = None,
+        speech: SpeechSettings | None = None,
     ) -> None:
         super().__init__(instructions=instructions)
         self._voice_card = voice_card
         self._worker_call = worker_call
+        # Wake calls qualify too. The legacy worker has no authenticated owner.
+        self._phone_history: _PhoneHistory | None = None
+        if (
+            worker_call is not None
+            and worker_call.owner == "josh"
+            and os.environ.get("MENTAT_HISTORY_SOCKET")
+        ):
+            self._phone_history = _PhoneHistory(worker_call, speech or phone().speech)
         self._room_name = worker_call.room if worker_call else room_name
         self._mentat_url = worker_call.origin if worker_call else mentat_url
         self._background = background
@@ -645,6 +737,15 @@ class FrontAgent(Agent):
 
         return super().stt_node(sent_audio(), model_settings)
 
+    def tts_node(self, text: AsyncIterable[str], model_settings: Any) -> Any:
+        # LiveKit splits off captions and filters markup before calling this node.
+        diagnostics = self._phone_history
+        if diagnostics is not None and (handle := self.session.current_speech) is not None:
+            segment = diagnostics.segments.get(handle)
+            if segment is not None:
+                return segment.observe(super().tts_node(segment.capture(text), model_settings))
+        return super().tts_node(text, model_settings)
+
     def recover_stalled_stt(self, speech_duration: float) -> None:
         """Reconnect a transcriber that heard speech but never committed it, and ask again."""
         if self._closed:
@@ -663,14 +764,31 @@ class FrontAgent(Agent):
             logger.exception("STT reconnect after a stall failed")
         if self._voice_mode == "interpreter":
             self._tts_provider.update_options(voice_id=self._default_voice)
-        self.session.say(STT_STALL_REPLY, allow_interruptions=True)
+        diagnostics = getattr(self, "_phone_history", None)
+        try:
+            handle = self.session.say(STT_STALL_REPLY, allow_interruptions=True)
+        except Exception:
+            if diagnostics is not None:
+                history(diagnostics.session, "tts.error", model=diagnostics.tts_model, language="en")
+            raise
+        if diagnostics is not None:
+            diagnostics.track(handle, language="en")
 
     async def on_user_turn_completed(self, chat_ctx: Any, new_message: Any) -> None:
         """Start backend work immediately, merging only a short continuation."""
         self._scribe_commits.close_line()
-        question = str(getattr(new_message, "text_content", "")).strip()
+        committed = str(getattr(new_message, "text_content", ""))
+        question = committed.strip()
+        diagnostics = getattr(self, "_phone_history", None)
         if not question or self._closed:
+            if diagnostics is not None:
+                history(
+                    diagnostics.session, "stt.ignored", model=diagnostics.stt_model,
+                    outcome="closed" if self._closed else "empty",
+                )
             return
+        if diagnostics is not None:
+            history(diagnostics.session, "stt.commit", model=diagnostics.stt_model, text=committed)
         input_audio = getattr(self, "_input_audio", None)
         if input_audio is not None:
             input_audio.commit(question)
@@ -716,10 +834,10 @@ class FrontAgent(Agent):
     async def _speak_turn(self, question: str, chat_ctx: Any) -> None:
         """Ask mentatd for this turn and speak its streamed text verbatim."""
         turn_id = uuid4().hex
-        self._ending_policy.delegation_started()
-        self._ending_changed()
-        self._background.play(AudioConfig(str(EARCON_PATH)))
-        backend_text = self._backend_text(question, turn_id, chat_ctx)
+        diagnostics = getattr(self, "_phone_history", None)
+        if diagnostics is not None:
+            history(diagnostics.session, "turn.input", turn=turn_id, text=question)
+        segment_index = 0
         speech_queue: asyncio.Queue[str | None] | None = None
         speech_handle: Any = None
         speech_completion: asyncio.Task[None] | None = None
@@ -729,9 +847,6 @@ class FrontAgent(Agent):
         ) -> AsyncGenerator[str, None]:
             while (text := await queue.get()) is not None:
                 yield text
-
-        self._voice_reply_number = getattr(self, "_voice_reply_number", 0) + 1
-        reply_number = self._voice_reply_number
 
         interpreter = getattr(self, "_voice_mode", "normal") == "interpreter"
         utterance_prefix = ""
@@ -826,6 +941,7 @@ class FrontAgent(Agent):
         def start_speech() -> tuple[
             asyncio.Queue[str | None], Any, asyncio.Task[None]
         ]:
+            nonlocal segment_index
             queue: asyncio.Queue[str | None] = asyncio.Queue()
             voice_id = utterance_voice if interpreter else getattr(self, "_voice_id", None)
             language = (
@@ -845,7 +961,18 @@ class FrontAgent(Agent):
                     reply=reply_number,
                     turn_id=turn_id,
                 )
-            handle = self.session.say(speech_source(queue), allow_interruptions=True)
+            try:
+                handle = self.session.say(speech_source(queue), allow_interruptions=True)
+            except Exception:
+                if diagnostics is not None:
+                    history(
+                        diagnostics.session, "tts.error", turn=turn_id, index=segment_index,
+                        model=diagnostics.tts_model, language=language or "",
+                    )
+                raise
+            if diagnostics is not None:
+                diagnostics.track(handle, turn=turn_id, index=segment_index, language=language or "")
+                segment_index += 1
             self._last_speech = handle
             completion = asyncio.create_task(handle.wait_for_playout())
             return queue, handle, completion
@@ -871,6 +998,11 @@ class FrontAgent(Agent):
             utterance_voice = getattr(self, "_voice_id", None)
             utterance_language = getattr(self, "_voice_language", None)
 
+        def interrupted() -> None:
+            if diagnostics is not None:
+                history(diagnostics.session, "turn.cancel", turn=turn_id, outcome="interrupted")
+            logger.info("delegation %s interrupted", turn_id)
+
         async def finish_speech() -> bool:
             nonlocal speech_queue, speech_handle, speech_completion
             if speech_queue is None or speech_handle is None or speech_completion is None:
@@ -884,12 +1016,12 @@ class FrontAgent(Agent):
                 await completion
             except asyncio.CancelledError:
                 if handle.interrupted:
-                    logger.info("delegation %s interrupted", turn_id)
+                    interrupted()
                     return True
                 handle.interrupt()
                 raise
             if handle.interrupted:
-                logger.info("delegation %s interrupted", turn_id)
+                interrupted()
                 return True
             speech_exception = handle.exception()
             if speech_exception is not None:
@@ -916,9 +1048,16 @@ class FrontAgent(Agent):
                 utterance_mode_refreshed = True
                 text = resolve_utterance_text(deferred_tag)
 
-        backend_iterator = backend_text.__aiter__()
+        backend_text = None
         backend_next: asyncio.Task[str | None] | None = None
         try:
+            self._ending_policy.delegation_started()
+            self._ending_changed()
+            self._background.play(AudioConfig(str(EARCON_PATH)))
+            backend_text = self._backend_text(question, turn_id, chat_ctx)
+            self._voice_reply_number = getattr(self, "_voice_reply_number", 0) + 1
+            reply_number = self._voice_reply_number
+            backend_iterator = backend_text.__aiter__()
             while True:
                 backend_next = asyncio.create_task(backend_iterator.__anext__())
                 if speech_completion is None:
@@ -937,7 +1076,7 @@ class FrontAgent(Agent):
                             backend_next.cancel()
                             await asyncio.gather(backend_next, return_exceptions=True)
                             backend_next = None
-                            logger.info("delegation %s interrupted", turn_id)
+                            interrupted()
                             return
                         await speech_completion
                         raise RuntimeError("speech ended before the backend segment boundary")
@@ -965,6 +1104,14 @@ class FrontAgent(Agent):
                 return
             if await finish_speech():
                 return
+        except asyncio.CancelledError:
+            if diagnostics is not None:
+                history(diagnostics.session, "turn.cancel", turn=turn_id, outcome="cancelled")
+            raise
+        except Exception:
+            if diagnostics is not None:
+                history(diagnostics.session, "turn.error", turn=turn_id, outcome="failed")
+            raise
         finally:
             if backend_next is not None:
                 backend_next.cancel()
@@ -973,7 +1120,8 @@ class FrontAgent(Agent):
                 speech_handle.interrupt()
                 if speech_completion is not None:
                     await asyncio.gather(speech_completion, return_exceptions=True)
-            await backend_text.aclose()
+            if backend_text is not None:
+                await backend_text.aclose()
 
     async def _apply_voice_mode(self, content: str, *, is_error: bool = False) -> bool:
         """Apply a validated tool result to this call's STT and TTS providers."""
@@ -1239,6 +1387,8 @@ class FrontAgent(Agent):
         except asyncio.CancelledError:
             raise
         except (TurnError, aiohttp.ClientError, TimeoutError) as error:
+            if (diagnostics := getattr(self, "_phone_history", None)) is not None:
+                history(diagnostics.session, "turn.error", turn=turn_id, outcome="backend")
             detail = type(error).__name__ if call else error
             logger.warning("delegation %s failed: %s", turn_id, detail)
             yield CONSULT_FAILED
@@ -1479,20 +1629,33 @@ async def entrypoint(ctx: JobContext) -> None:
         get_job_context().shutdown()
 
     agent: FrontAgent | None = None
+    diagnostics: _PhoneHistory | None = None
+    close_outcome = ""
+
+    def close_history(outcome: str) -> None:
+        nonlocal diagnostics
+        if diagnostics is not None:
+            history(diagnostics.session, "session.close", outcome=outcome)
+            diagnostics = None
 
     async def _close_audio() -> None:
-        if agent is not None:
-            await agent.aclose()
+        try:
+            if agent is not None:
+                await agent.aclose()
+        finally:
+            close_history(close_outcome)
         await _close_voice_room_io()
         await background.aclose()
 
     @session.on("close")
-    def _on_close(_: Any) -> None:
-        nonlocal cleanup_task, timer_task
+    def _on_close(event: Any) -> None:
+        nonlocal cleanup_task, timer_task, close_outcome
         if timer_task is not None:
             timer_task.cancel()
             timer_task = None
         if cleanup_task is None:
+            if getattr(event, "error", None) is not None:
+                close_outcome = "failed"
             logger.info("voice session closing")
             cleanup_task = asyncio.create_task(
                 run_close_sequence(
@@ -1540,7 +1703,11 @@ async def entrypoint(ctx: JobContext) -> None:
         default_voice=default_voice,
         voice_resolver=voice_resolver,
         worker_call=call,
+        speech=speech,
     )
+    diagnostics = agent._phone_history
+    if diagnostics is not None:
+        session.on("user_input_transcribed", diagnostics.transcribed)
 
     @session.on("user_input_transcribed")
     def _on_user_input_transcribed(event: Any) -> None:
@@ -1549,6 +1716,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
     @session.on("user_transcription_timeout")
     def _on_transcription_timeout(event: Any) -> None:
+        if diagnostics is not None:
+            history(diagnostics.session, "stt.timeout", model=diagnostics.stt_model)
         if agent is not None:
             agent.recover_stalled_stt(event.speech_duration)
 
@@ -1567,10 +1736,16 @@ async def entrypoint(ctx: JobContext) -> None:
         )
         _rearm_timer()
 
-    if allow_private:
-        await session.start(agent=agent)
-    else:
-        await session.start(agent=agent, record=False)
+    if diagnostics is not None:
+        history(diagnostics.session, "session.open")
+    try:
+        if allow_private:
+            await session.start(agent=agent)
+        else:
+            await session.start(agent=agent, record=False)
+    except (Exception, asyncio.CancelledError):
+        close_history("failed")
+        raise
 
 
 def voice_worker_load(worker: agents.AgentServer) -> float:
