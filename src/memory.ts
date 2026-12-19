@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { formatMemoryRecord, parseMemoryRecord, type FactSource, type MemoryHeader } from './memory-format.ts';
 import { formatMemoryIndex } from './memory-index.ts';
 import type { Logger } from './log.ts';
-import { normalizedFact, writeUpSaveDenial } from './writeup.ts';
+import { writeUpSaveDenial } from './writeup.ts';
 
 const execFileAsync = promisify(execFile);
 const locks = new Map<string, Promise<void>>();
@@ -104,12 +104,16 @@ export class MemoryStore {
       }
       // A summary can paraphrase any fact. Invalidate it as a unit, without
       // promoting other body text into the index or increasing its byte count.
-      const body = target === undefined ? undefined : normalizedFact(target);
-      const removedFacts = existing.facts.filter((stored) => body === undefined || normalizedFact(stored) === body);
-      const text = fact === undefined ? undefined : existing.text.split('\n')
-        .filter((line) => !line.startsWith('- ') || !removedFacts.includes(line.slice(2)))
-        .map((line) => line.startsWith('summary: ') ? 'summary: -' : line)
-        .join('\n');
+      // Match one stored line exactly. Case and provenance can distinguish facts.
+      const removedFacts = target === undefined ? existing.facts : [target];
+      let text: string | undefined;
+      if (target !== undefined) {
+        const lines = existing.text.split('\n');
+        const index = lines.indexOf(`- ${target}`);
+        if (index < 0) throw new Error(`memory fact is missing from record ${id}`);
+        lines.splice(index, 1);
+        text = lines.map((line) => line.startsWith('summary: ') ? 'summary: -' : line).join('\n');
+      }
 
       const before = await this.everydayRecords();
       const after = tier === 'everyday' ? before.filter((record) => record.id !== id) : before;

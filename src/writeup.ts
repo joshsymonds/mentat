@@ -16,7 +16,7 @@ function normalized(text: string): string {
   return text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-export function normalizedFact(text: string): string {
+function normalizedFact(text: string): string {
   return normalized(text).replace(/^\[\d{4}-\d{2}-\d{2}, (?:josh|inferred|third-party)\]\s*/, '');
 }
 
@@ -42,7 +42,7 @@ export function writeUpSaveDenial(input: Record<string, unknown>, tombstones: st
   const denial = 'Corrected or forgotten memory requires an explicit edit. Skip this proposal.';
   const aliases = strings(input.aliases);
   const names = [input.name, ...aliases].filter((name): name is string => typeof name === 'string').map(normalized);
-  const fields = [input.name, ...aliases, input.relation, input.contact, input.group, input.summary]
+  const fields = [input.id, input.name, ...aliases, input.relation, input.contact, input.group, input.summary]
     .filter((field): field is string => typeof field === 'string').map(normalized);
   fields.push(...strings(input.facts).map(normalizedFact));
   for (const line of tombstones.split('\n')) {

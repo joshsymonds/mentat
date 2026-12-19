@@ -95,7 +95,7 @@ describe('write-up tool decision', () => {
     for (const fields of [
       { summary: 'Materials include BLUE\ttile, stone and wood.' },
       { facts: ['[2026-01-01, josh] Samples of blue tile.'] },
-      { relation: 'red' }, { group: 'Red' }, { contact: 'blue tile' },
+      { id: 'red' }, { relation: 'red' }, { group: 'Red' }, { contact: 'blue tile' },
       { name: 'Art: Supplies' }, { aliases: ['  ART:   supplies  '] },
     ]) {
       const decision = writeUpToolDecision(tool, { ...proposal, ...fields }, tombstones);

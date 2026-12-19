@@ -540,11 +540,20 @@ describe('automatic memory saves', () => {
     }, 'write-up')).rejects.toThrow(/explicit edit/);
   });
 
-  it('scrubs a paraphrased summary and duplicate bodies without promoting retained facts or changing the paired tier', async () => {
+  it('forgets only the selected fact without normalizing units or provenance', async () => {
+    const store = makeStore();
+    const survivors = ['[2025-01-01, inferred] Power: 5 MW', '[2025-01-02, third-party] Power: 5 mW'];
+    await store.save({ ...original, facts: ['Power: 5 mW', ...survivors] });
+    await store.forget(original.id, original.tier, '[2026-09-30, josh] Power: 5 mW');
+    expect(parseMemoryRecord((await store.read(original.id)).text).facts).toEqual(survivors);
+    expect(await store.tombstones()).not.toMatch(/5 MW|third-party/);
+  });
+
+  it('scrubs a paraphrased summary without promoting retained facts or changing the paired tier', async () => {
     const store = makeStore();
     await store.save({
       ...original, header: { ...original.header, summary: 'Pick fruit in the seventh month.' },
-      facts: [...original.facts, '[2024-01-01, inferred] HARVEST   IN JULY.'],
+      facts: original.facts,
     });
     await store.save({ ...original, tier: 'private', header: { ...original.header, summary: 'Private hours' },
       facts: ['Private appointment at noon.'] });
