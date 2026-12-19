@@ -240,6 +240,7 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(post.kwargs["allow_redirects"], False)
                     payload = post.kwargs["json"]
                     self.assertEqual(payload["session_id"], "voice-" + ROOM)
+                    self.assertEqual(payload["voice_input"], {"id": "turn", "question": question})
                     self.assertEqual(payload["meta"], {
                         "surface": "voice", "user": owner, "voice_mode": "normal", "voice_language": "en",
                     })
@@ -254,6 +255,100 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(value, front.instructions + json.dumps(payload))
                 for value in (KEY, "SENTINEL", ROOM, "Josh", "Justin", owner):
                     self.assertNotIn(value, str(logs.output))
+
+    async def test_voice_input_uses_current_speech_turn_id_and_question_only(self):
+        front = await self.start_call("josh", False)
+        spoken = []
+
+        def say(source, *, allow_interruptions):
+            async def playout():
+                async for text in source:
+                    spoken.append(text)
+
+            return SimpleNamespace(
+                interrupted=False, wait_for_playout=playout, exception=lambda: None,
+            )
+
+        self.session.say.side_effect = say
+        chat = SimpleNamespace(items=[])
+        first = "What time is it in Paris?"
+        second = "And in São Paulo?"
+        with patch.object(FrontAgent, "session", self.session), \
+                patch.object(worker, "write_turn_marker") as marker, \
+                patch.object(worker, "write_voice_trace"), self.assertLogs(logger, "DEBUG") as logs:
+            await front._speak_turn(first, chat)
+            chat.items.append(SimpleNamespace(type="message", role="user", text_content=first))
+            front._last_speech = SimpleNamespace(interrupted=True, chat_items=[])
+            await front._speak_turn(second, chat)
+        self.assertEqual(spoken, ["Test reply.", "Test reply."])
+        ids = [call.args[1] for call in marker.call_args_list]
+        self.assertEqual(len(set(ids)), 2)
+        for turn_id, question, post in zip(ids, (first, second), self.post.call_args_list[1:], strict=True):
+            self.assertRegex(turn_id, r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")
+            self.assertEqual(post.kwargs["json"]["voice_input"], {"id": turn_id, "question": question})
+            self.assertNotIn(question, str(logs.output))
+        envelope = self.post.call_args.kwargs["json"]["text"]
+        self.assertIn("The last utterance was interrupted", envelope)
+        self.assertIn(first, envelope)
+        self.assertTrue(envelope.endswith("Question:\n" + second))
+
+    async def post_turn(self, front, question):
+        self.post.side_effect = [DaemonResponse(TURN)]
+        stream = front._backend_text(question, "turn", SimpleNamespace(items=[]))
+        self.assertEqual([part async for part in stream], ["Test reply."])
+        payload = self.post.call_args.kwargs["json"]
+        self.assertIn("Question:\n" + question, payload["text"])
+        return payload
+
+    async def test_voice_input_skips_unsafe_questions_without_rewriting_text(self):
+        front = await self.start_call("justin", False)
+        for question in ("", "   ", "a\rb", "a\nb", "a\tb", "a\x00b", "a\x7fb", "a\x85b", "x" * 501):
+            with self.subTest(question=question):
+                payload = await self.post_turn(front, question)
+                self.assertNotIn("voice_input", payload)
+                self.assertTrue(payload["text"].endswith("Question:\n" + question))
+        question = " " + "é" * 498 + " "
+        payload = await self.post_turn(front, question)
+        self.assertEqual(payload["voice_input"], {"id": "turn", "question": question})
+
+    async def test_voice_input_skips_sms_consent_until_cancelled(self):
+        front = await self.start_call("justin", False)
+        for question in (
+            "SMS Alex we're leaving.", "Text Alex we're leaving.",
+            "Actually, make it tomorrow.", "Yes.", "No, don't send it.",
+        ):
+            with self.subTest(question=question):
+                self.assertNotIn("voice_input", await self.post_turn(front, question))
+        question = "What time is it?"
+        payload = await self.post_turn(front, question)
+        self.assertEqual(payload["voice_input"], {"id": "turn", "question": question})
+
+    async def test_pending_sms_only_suppresses_voice_input_in_its_own_call(self):
+        first = await self.start_call("justin", False)
+        await self.post_turn(first, "Text Alex I'll be there at six.")
+        second = await self.start_call("josh", True)
+        question = "Seven would be better."
+        self.assertIn("voice_input", await self.post_turn(second, question))
+        self.assertNotIn("voice_input", await self.post_turn(first, question))
+
+    async def test_voice_input_skips_other_languages_modes_and_transitions(self):
+        front = await self.start_call("justin", False)
+        for question in ("Can we continue in Spanish, please?", "Please interpret for me."):
+            self.assertNotIn("voice_input", await self.post_turn(front, question))
+        front._voice_mode_note = "Voice mode change failed."
+        question = "Set a timer for five minutes."
+        payload = await self.post_turn(front, question)
+        self.assertNotIn("voice_input", payload)
+        self.assertTrue(payload["text"].endswith(question + "\n\nVoice mode change failed."))
+        self.assertIn("voice_input", await self.post_turn(front, question))
+        with patch.object(FrontAgent, "session", self.session):
+            for mode, language in (("normal", "fr"), ("conversation", "en"), ("interpreter", "es")):
+                setting = {"mode": mode, "language": language}
+                self.assertTrue(await front._apply_voice_mode(json.dumps({"voice_mode": setting})))
+                payload = await self.post_turn(front, question)
+                self.assertNotIn("voice_input", payload)
+                self.assertEqual(payload["meta"]["voice_mode"], mode)
+                self.assertEqual(payload["meta"]["voice_language"], language)
 
     async def test_conversation_errors_and_redirects_are_not_logged_or_retried(self):
         front = await self.start_call("justin", False)
@@ -302,6 +397,7 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, ["Test reply."])
         payload = self.post.call_args.kwargs["json"]
         self.post.assert_called_once_with("http://legacy.invalid/v1/conversation", json=payload)
+        self.assertEqual(set(payload), {"session_id", "text", "meta", "effort"})
         self.assertEqual(payload["session_id"], "voice-android-fixture")
         self.assertEqual(payload["meta"]["user"], "josh")
 

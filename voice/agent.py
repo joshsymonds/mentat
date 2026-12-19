@@ -202,6 +202,23 @@ def is_sms_decline(text: str) -> bool:
     )
 
 
+def is_local_voice_question(question: str) -> bool:
+    """Leave unsafe text and sensitive requests to the full conversation."""
+    if len(question) > 500 or not question.strip() or not question.isprintable():
+        return False
+    # Be conservative even for SMS wording outside the speech buffer's triggers.
+    if re.search(r"\b(?:sms|send it)\b", question, re.I):
+        return False
+    # A request to enter another mode still arrives under normal English settings.
+    return not re.search(
+        r"\b(?:interpret(?:er|ing)?|translat(?:e|ing|ion)|language|"
+        r"(?:voice|conversation|normal) mode|switch (?:back )?to|"
+        r"speak|(?:continue|talk|reply|respond|answer) in)\b",
+        question,
+        re.I,
+    )
+
+
 class SmsCommentaryBuffer:
     """Append a complete SMS delegation after its result, retaining tool boundaries."""
 
@@ -1072,13 +1089,25 @@ class FrontAgent(Agent):
     async def _backend_text(
         self, question: str, turn_id: str, chat_ctx: Any
     ) -> AsyncGenerator[str | None, None]:
-        sms_mode = is_sms_request(question)
+        call = getattr(self, "_worker_call", None)
+        sms_request = is_sms_request(question)
+        # Check before this turn can clear pending consent or consume a mode note.
+        include_voice_input = (
+            call is not None
+            and self._voice_mode == "normal"
+            and self._voice_language == "en"
+            and not sms_request
+            and not self._sms_consent
+            and not self._voice_mode_note
+            and is_local_voice_question(question)
+        )
+        sms_mode = sms_request
         sms_declined = self._sms_consent and is_sms_decline(question)
         if self._sms_consent and (is_sms_followup(question) or sms_declined):
             sms_mode = True
         elif self._sms_consent and not sms_mode:
             self._sms_consent = False
-        if is_sms_request(question):
+        if sms_request:
             self._sms_consent = True
         if sms_declined:
             self._sms_consent = False
@@ -1093,7 +1122,6 @@ class FrontAgent(Agent):
                 "The last utterance was interrupted before any words were "
                 "confirmed played. Do not assume the user heard it."
             )
-        call = getattr(self, "_worker_call", None)
         owner_options = {"owner": call.owner} if call else {}
         envelope = consult_envelope(
             self._voice_card,
@@ -1124,15 +1152,18 @@ class FrontAgent(Agent):
         timeout = WORKER_TURN_TIMEOUT if call else TIMEOUT
         try:
             async with aiohttp.ClientSession(timeout=timeout) as http:
+                payload = turn_request(
+                    self._room_name,
+                    envelope,
+                    voice_mode=self._voice_mode,
+                    voice_language=self._voice_language,
+                    **owner_options,
+                )
+                if include_voice_input:
+                    payload["voice_input"] = {"id": turn_id, "question": question}
                 async with http.post(
                     f"{self._mentat_url}/v1/conversation",
-                    json=turn_request(
-                        self._room_name,
-                        envelope,
-                        voice_mode=self._voice_mode,
-                        voice_language=self._voice_language,
-                        **owner_options,
-                    ),
+                    json=payload,
                     **(call.post_options() if call else {}),
                 ) as response:
                     if response.status != 200:
