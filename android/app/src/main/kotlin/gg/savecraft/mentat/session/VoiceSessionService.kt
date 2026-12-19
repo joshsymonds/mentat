@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.app.UiModeManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Binder
@@ -21,26 +22,35 @@ import gg.savecraft.mentat.core.TokenEndpoint
 import gg.savecraft.mentat.core.Transcript
 import gg.savecraft.mentat.core.TranscriptSegment
 import java.time.ZoneId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 open class VoiceSessionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val binder = LocalBinder()
     private lateinit var controller: VoiceSessionController
     private var started = false
+    private var manualJob: Job? = null
+    private var ownsMicrophone = false
 
     open val state: StateFlow<SessionState>
         get() = controller.state
@@ -72,8 +82,17 @@ open class VoiceSessionService : Service() {
                 stopVoiceService()
                 return START_NOT_STICKY
             }
-            serviceScope.launch {
-                controller.start()
+            manualJob = serviceScope.launch {
+                voiceMicrophone.manual {
+                    ownsMicrophone = true
+                    try {
+                        controller.start()
+                        // The room outlives start(). Keep ownership until close.
+                        awaitCancellation()
+                    } finally {
+                        ownsMicrophone = false
+                    }
+                }
             }
         }
         return START_NOT_STICKY
@@ -95,7 +114,7 @@ open class VoiceSessionService : Service() {
 
     fun mute(muted: Boolean) {
         serviceScope.launch {
-            controller.mute(muted)
+            if (ownsMicrophone) controller.mute(muted)
         }
     }
 
@@ -109,20 +128,17 @@ open class VoiceSessionService : Service() {
         }
     }
 
-    protected open fun tokenEndpoint(): TokenEndpoint = HttpTokenEndpoint(AppSettings(this).tokenEndpointUrl)
+    protected open fun tokenEndpoint(): TokenEndpoint {
+        val settings = AppSettings(this)
+        return HttpTokenEndpoint(settings.tokenEndpointUrl, deviceToken = settings.deviceToken)
+    }
 
     protected open fun liveKitSession(): LiveKitSession = AndroidLiveKitSession(this)
 
-    /** Time zone, a recent fix, and Android Auto's car mode, read without waiting on anything. */
-    protected open fun callContext(): CallContext = CallContext(
-        timeZone = ZoneId.systemDefault().id,
-        location = PhoneLocation(this).recent(),
-        driving = getSystemService(UiModeManager::class.java)?.currentModeType ==
-            Configuration.UI_MODE_TYPE_CAR,
-    )
-
+    protected open fun callContext(): CallContext = voiceCallContext()
 
     protected open fun stopVoiceService() {
+        manualJob?.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -155,6 +171,14 @@ open class VoiceSessionService : Service() {
     }
 }
 
+/** Time zone, a recent fix, and Android Auto's car mode, read without waiting on anything. */
+internal fun Context.voiceCallContext() = CallContext(
+    timeZone = ZoneId.systemDefault().id,
+    location = PhoneLocation(this).recent(),
+    driving = getSystemService(UiModeManager::class.java)?.currentModeType ==
+        Configuration.UI_MODE_TYPE_CAR,
+)
+
 internal class VoiceSessionController(
     private val tokenEndpoint: TokenEndpoint,
     private val liveKitSession: LiveKitSession,
@@ -162,6 +186,7 @@ internal class VoiceSessionController(
     private val scope: CoroutineScope,
     private val callContext: () -> CallContext? = { null },
     private val tokenDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val requireChime: Boolean = false,
 ) {
     private val machine = SessionStateMachine()
     private val transcriptStore = Transcript()
@@ -195,6 +220,7 @@ internal class VoiceSessionController(
                     } catch (exception: CancellationException) {
                         throw exception
                     } catch (exception: Exception) {
+                        if (requireChime) throw exception
                         Log.w("MentatAssist", "Unable to play listening chime", exception)
                     }
                 }
@@ -220,16 +246,22 @@ internal class VoiceSessionController(
                         transition(SessionEvent.TokenFailed(exception.message ?: "Unable to fetch voice token"))
                         return@withPreconnectAudio
                     }
+                    currentCoroutineContext().ensureActive()
                     transition(SessionEvent.TokenReceived(grant))
                     try {
                         liveKitSession.connect(grant.url, grant.token)
+                        currentCoroutineContext().ensureActive()
                         liveKitSession.setMicEnabled(true)
                         mutableMicEnabled.value = true
+                    } catch (exception: CancellationException) {
+                        throw exception
                     } catch (exception: Exception) {
                         transition(SessionEvent.ConnectFailed(exception.message ?: "Unable to connect to voice session"))
                     }
                 }
             }
+        } catch (exception: CancellationException) {
+            throw exception
         } catch (exception: Exception) {
             val reason = exception.message ?: "Unable to start audio capture"
             when (state.value) {
@@ -308,3 +340,33 @@ internal class VoiceSessionController(
         mutableState.value = machine.transition(event)
     }
 }
+
+/** Both services run in the app process. Give an explicit assist priority over
+ * detection, outstanding claims, and even a conversation started by wake. */
+internal class VoiceMicrophone {
+    private val exclusive = Mutex()
+    private val manualUsers = MutableStateFlow(0)
+
+    suspend fun manual(session: suspend () -> Unit) {
+        manualUsers.update { it + 1 }
+        try {
+            exclusive.withLock { session() }
+        } finally {
+            manualUsers.update { it - 1 }
+        }
+    }
+
+    suspend fun listen(listener: suspend () -> Unit) {
+        manualUsers.collectLatest { users ->
+            // collectLatest cancels the listener. The lock also waits for its
+            // finally blocks (including AudioRecord.release on IO) to finish.
+            if (users == 0) {
+                exclusive.withLock {
+                    if (manualUsers.value == 0) listener()
+                }
+            }
+        }
+    }
+}
+
+internal val voiceMicrophone = VoiceMicrophone()
