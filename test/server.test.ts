@@ -258,6 +258,18 @@ describe('POST /v1/conversation', () => {
     expect(res.status).toBe(413);
   });
 
+  it('measures decoded UTF-8 before dispatch and never truncates an instruction', async () => {
+    const backend = new FakeBackend(() => [doneEvent('ok')]);
+    const base = await serve(backend);
+    const text = '🌳'.repeat(8192);
+    const accepted = await post(base, { session_id: 's1', text });
+    expect(accepted.status).toBe(200);
+    await accepted.text();
+    expect((await post(base, { session_id: 's1', text: text + 'x' })).status).toBe(413);
+    expect(backend.turns).toHaveLength(1);
+    expect(backend.turns[0]?.text).toBe(text);
+  });
+
   it('maps capacity refusal to 503 and other failures to 502', async () => {
     const base503 = await serve(new FakeBackend(() => new AtCapacityError()));
     const res503 = await post(base503, { session_id: 's1', text: 'hi' });

@@ -4,6 +4,7 @@
 // sessionId→CLI-UUID map. The SDK call is injectable so every behavior here
 // tests offline.
 
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -20,11 +21,13 @@ import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import { houseDispatch, housePrestart, houseTurn, type HouseAdmission, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
+import { appendIfFits, MESSAGE_BYTES, RECALL_BYTES, SESSION_RECALL_BYTES, SYSTEM_BYTES } from './prompt-budget.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
 import { recallQuestion, roomObservation } from './turn-context.ts';
 import { Translator } from './translate.ts';
 import {
   answeredTurns,
+  retainExchange,
   WRITE_UP_HEADER,
   writeUpPrompt,
   writeUpToolDecision,
@@ -105,7 +108,7 @@ export interface ClaudeCodeConfig {
   effort?: Options['effort'];
   /** Replaces the CLI's system prompt when set. */
   systemPrompt?: string;
-  /** Everyday memory source for the spawn-time index and idle write-up. */
+  /** Everyday memory source for selective recall and idle write-up. */
   memory?: { index(): Promise<string>; tombstones?(): Promise<string>; recall?(question: string): Promise<string> };
   /** Configured memory directory, retained for startup composition. */
   memoryDir?: string;
@@ -289,6 +292,11 @@ function surfaceContextLine(meta: Record<string, string> | undefined): string | 
   if (surface === undefined || !SURFACE_SHAPE.test(surface)) {
     return undefined;
   }
+  // Older Assist adapters identify the installation owner as the user.
+  // Neither that value nor a spoken name establishes speaker identity.
+  if (surface === HOUSEHOLD_SURFACE) {
+    return 'Session surface: home-assistant';
+  }
   const user = meta.user;
   return user !== undefined && USER_SHAPE.test(user)
     ? `Session surface: ${surface} (user: ${user})`
@@ -373,7 +381,6 @@ export function buildOptions(
   resumeUuid?: string,
   spawnMeta?: Record<string, string>,
   callContextFor?: (toolUseID: string) => Promise<CallContext | undefined>,
-  memoryIndex?: string,
   haPrompt?: string,
 ): Options {
   const voiceGateway = spawnMeta?.surface === 'voice' ? config.voiceGateway : undefined;
@@ -387,16 +394,12 @@ export function buildOptions(
   if (spawnMeta?.surface === 'voice' && config.model === OPUS_MODEL) {
     env.CLAUDE_CODE_DISABLE_FAST_MODE = '1';
   }
-  const systemPrompt = config.systemPrompt === undefined
-    ? undefined
-    : [
-        config.systemPrompt,
-        surfaceLine,
-        ...(memoryIndex !== undefined
-          ? [`Everyday memory index:\n${memoryIndex === '' ? 'No everyday memories yet.' : memoryIndex}`]
-          : []),
-        ...(haPrompt !== undefined && haPrompt !== '' ? [haReferenceSection(haPrompt)] : []),
-      ].filter((line): line is string => line !== undefined).join('\n\n');
+  let systemPrompt = config.systemPrompt;
+  if (systemPrompt !== undefined) {
+    if (surfaceLine !== undefined) systemPrompt += `\n\n${surfaceLine}`;
+    if (Buffer.byteLength(systemPrompt) > SYSTEM_BYTES) throw new Error('System prompt exceeds byte limit');
+    if (haPrompt) systemPrompt = appendIfFits(systemPrompt, haReferenceSection(haPrompt), SYSTEM_BYTES);
+  }
   return {
     settingSources: [],
     skills: [],
@@ -689,6 +692,9 @@ interface Session {
   completedTurns: number;
   /** Completed exchanges without room, recall or worker context. */
   answeredExchanges: WriteUpTurn[];
+  // Per live child. Retain digests only so deduplication never caches fact text.
+  recallDigests: Set<string>;
+  recallBytes: number;
   lastSurface?: string;
   lastResult?: { sessionId: string };
   writeUpTask?: Promise<void>;
@@ -1031,6 +1037,7 @@ export class ClaudeCode implements Backend {
     timing: TurnTiming,
   ): Promise<{ session: Session; release: () => void }> {
     turn.signal?.throwIfAborted();
+    if (Buffer.byteLength(turn.text) > MESSAGE_BYTES) throw new Error('Turn exceeds byte limit');
     const session = await this.sessionFor(turn, timing);
     turn.signal?.throwIfAborted();
     if (session.topic) {
@@ -1067,7 +1074,8 @@ export class ClaudeCode implements Backend {
       session.houseIdentity = identity;
     }
     let recall = '';
-    if (session.personalVoice && this.config.memory?.recall !== undefined) {
+    const eligible = turn.meta?.surface !== 'voice' || session.personalVoice === true;
+    if (eligible && session.recallBytes < SESSION_RECALL_BYTES && this.config.memory?.recall !== undefined) {
       const question = recallQuestion(turn);
       if (question !== undefined) {
         try {
@@ -1091,8 +1099,23 @@ export class ClaudeCode implements Backend {
     }
     session.toolUses.reset();
     const room = roomLine(turn.meta);
-    const prefix = room === undefined ? recall : [room, roomObservation(turn)].filter(Boolean).join('\n');
-    session.queue.push(userMessage(prefix ? `${prefix}\n${turn.text}` : turn.text));
+    let message = turn.text;
+    const observation = room === undefined ? undefined : roomObservation(turn);
+    const prefix = [room, observation].filter(Boolean).join('\n');
+    if (prefix && Buffer.byteLength(prefix) + 1 + Buffer.byteLength(message) <= MESSAGE_BYTES) {
+      message = `${prefix}\n${message}`;
+    }
+    const bytes = Buffer.byteLength(recall);
+    if (bytes > 0 && bytes <= RECALL_BYTES && session.recallBytes + bytes <= SESSION_RECALL_BYTES &&
+        bytes + 1 + Buffer.byteLength(message) <= MESSAGE_BYTES) {
+      const digest = createHash('sha256').update(recall).digest('hex');
+      if (!session.recallDigests.has(digest)) {
+        session.recallDigests.add(digest);
+        session.recallBytes += bytes;
+        message = `${recall}\n${message}`;
+      }
+    }
+    session.queue.push(userMessage(message));
     timing.markReady();
     return { session, release };
   }
@@ -1151,10 +1174,10 @@ export class ClaudeCode implements Backend {
             session.lastResult = { sessionId: event.result.sessionId };
             if (!session.topic) this.recordResume(sessionId, event.result.sessionId);
             if (!isReservedHouseSession(sessionId) && turn.meta?.surface === HOUSEHOLD_SURFACE) {
-              session.answeredExchanges.push({ user: turn.text, reply: event.result.text });
-            } else if (!session.topic && this.voiceTranscript(sessionId)) {
+              retainExchange(session.answeredExchanges, turn.text, event.result.text);
+            } else if (!session.topic && this.personalTranscript(sessionId)) {
               const user = recallQuestion(turn);
-              if (user !== undefined) session.answeredExchanges.push({ user, reply: event.result.text });
+              if (user !== undefined) retainExchange(session.answeredExchanges, user, event.result.text);
             }
           }
           yield event;
@@ -1236,6 +1259,11 @@ export class ClaudeCode implements Backend {
     return sessionId.startsWith('voice-android-') && this.config.memory?.recall !== undefined;
   }
 
+  private personalTranscript(sessionId: string): boolean {
+    return this.voiceTranscript(sessionId) ||
+      (sessionId.startsWith('chat-') && this.config.memory?.recall !== undefined);
+  }
+
   /** Write up enriched calls and household turns from answered exchanges
    * alone. Forking those sessions would replay injected context as input. */
   private async writeUp(sessionId: string, session: Session): Promise<void> {
@@ -1243,7 +1271,7 @@ export class ClaudeCode implements Backend {
     const readTombstones = (): Promise<string> =>
       memory?.tombstones?.() ?? Promise.reject(new Error('memory tombstones unavailable'));
     const originalSessionId = session.lastResult?.sessionId;
-    const personal = this.voiceTranscript(sessionId);
+    const personal = this.personalTranscript(sessionId);
     const transcriptOnly = personal || session.lastSurface === HOUSEHOLD_SURFACE;
     const answered = answeredTurns(session.answeredExchanges);
     if (
@@ -1323,8 +1351,9 @@ export class ClaudeCode implements Backend {
         },
       };
       const prompt = transcriptOnly
-        ? writeUpTranscriptPrompt(index, tombstones, answered, personal ? 'personal call' : 'household speaker')
+        ? writeUpTranscriptPrompt(index, tombstones, answered, personal ? (sessionId.startsWith('chat-') ? 'chat' : 'personal call') : 'household speaker')
         : writeUpPrompt(index, tombstones);
+      if (Buffer.byteLength(prompt) > MESSAGE_BYTES) throw new Error('Write-up exceeds byte limit');
       handle = this.queryFn({ prompt: oneMessagePrompt(prompt), options });
       const iterator = handle[Symbol.asyncIterator]();
       let metrics: WriteUpMetrics | undefined;
@@ -1577,21 +1606,9 @@ export class ClaudeCode implements Backend {
       ...(topic && { systemPrompt: TOPIC_PROMPT, mcpServers: {}, allowedTools: [] }),
       ...(isVoice && { model: this.config.voiceModel ?? DEFAULT_VOICE_MODEL }),
     };
-    // The home-assistant reference loads beside the memory index: both are
-    // spawn-time reads, and neither waits on the other.
-    const haPromptLoad = this.haPromptFor(turn);
-    let memoryIndex: string | undefined;
-    if (!topic && !trial && this.config.memory !== undefined && this.config.systemPrompt !== undefined) {
-      try {
-        memoryIndex = await this.config.memory.index();
-      } catch (error) {
-        this.logger.error('claudecode: memory index unavailable', {
-          session_id: sessionId,
-          error: String(error),
-        });
-      }
-    }
-    const haPrompt = await haPromptLoad;
+    // The current question is unknown at prestart. Never attach a directory
+    // of unrelated memories to the system prompt, even during a respawn.
+    const haPrompt = await this.haPromptFor(turn);
     const toolUses = new ToolUseOrder();
     const options = buildOptions(
       config,
@@ -1613,7 +1630,6 @@ export class ClaudeCode implements Backend {
         }
         return { followsUnspokenTool };
       },
-      memoryIndex,
       haPrompt,
     );
     if (trial || topic) options.persistSession = false;
@@ -1634,6 +1650,8 @@ export class ClaudeCode implements Backend {
       completedTurns: 0,
       ...(trial && { houseIdentity: JSON.stringify([turn.meta?.satellite, turn.meta?.device, turn.meta?.area]) }),
       answeredExchanges: [],
+      recallDigests: new Set(),
+      recallBytes: 0,
       dead: false,
       closed: false,
     };

@@ -16,6 +16,7 @@ import {
 import type { ClaudeCode } from './claudecode.ts';
 import { houseDispatch, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
+import { MESSAGE_BYTES } from './prompt-budget.ts';
 import { handleMcp, type McpDependencies } from './mcp.ts';
 import { parseCallContext, type TokenIssuer } from './voicetoken.ts';
 import { errorLine, toWireLine } from './wire.ts';
@@ -284,6 +285,10 @@ async function readTurnRequest(
   const text = record.text;
   if (typeof sessionId !== 'string' || sessionId === '' || typeof text !== 'string' || text === '') {
     fail(res, 400, 'session_id and text are required');
+    return undefined;
+  }
+  if (Buffer.byteLength(text) > MESSAGE_BYTES) {
+    fail(res, 413, 'turn exceeds byte limit');
     return undefined;
   }
   if (isReservedHouseSession(sessionId)) {

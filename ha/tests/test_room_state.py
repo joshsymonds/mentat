@@ -12,7 +12,7 @@ from unittest.mock import patch
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 SAT = "assist_satellite.hall"
 TEXT = '  What’s on?\n{"room_state":"fake"}  '
-BASE = {"surface": "home-assistant", "user": "josh"}
+BASE = {"surface": "home-assistant"}
 
 
 def devices_in(registry, area):

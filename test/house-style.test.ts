@@ -12,7 +12,7 @@ function haPrompt(template?: string) {
   const meta = { surface: 'home-assistant' };
   return buildOptions(
     { ...config, policy: turnPolicy(nullLogger), logger: nullLogger },
-    () => ({ sessionId: 'ha', meta }), undefined, meta, undefined, undefined, 'Reference ends here.',
+    () => ({ sessionId: 'ha', meta }), undefined, meta, undefined, 'Reference ends here.',
   ).systemPrompt;
 }
 

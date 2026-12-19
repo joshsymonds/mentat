@@ -79,8 +79,14 @@ it('recalls a current everyday detail on personal voice, then honors forgetting 
     await post('conversation', JSON.stringify({ session_id: 'ha-room', text: question,
       meta: { surface: 'home-assistant', user: 'josh', area: 'Kitchen', satellite_id: 'assist_satellite.kitchen',
         device_id: 'mic', room_state: '{"lights_on":1,"lights_known":2}' } }));
-    expect(inputs[1]).not.toContain('dawn on Saturdays');
+    expect(inputs[1]).toContain('dawn on Saturdays');
     expect(inputs[1]).toContain('1 of 2');
+    const chat = (session_id: string) => post('conversation',
+      JSON.stringify({ session_id, text: question, meta: { surface: 'chat' } }));
+    await chat('chat-desktop');
+    expect(inputs[2]).toContain('dawn on Saturdays');
+    await chat('chat-desktop');
+    expect(inputs[3]).not.toContain('dawn on Saturdays');
 
     const owner = { user: 'josh', voice_mode: 'normal', driving: false } as const;
     const resume = { ...owner, action: 'continue', sessionId: 'new-chat', surface: 'chat', question } as const;
@@ -91,20 +97,28 @@ it('recalls a current everyday detail on personal voice, then honors forgetting 
     await memory.forget('orchard', 'everyday', fact);
     expect(backend[topicDispatch](resume).kind).toBe('unavailable');
     await post('conversation', request);
-    expect(inputs[2]).not.toContain('dawn on Saturdays');
-    expect(inputs).toHaveLength(3);
+    expect(inputs[4]).not.toContain('dawn on Saturdays');
+    await chat('chat-fresh');
+    expect(inputs[5]).not.toContain('dawn on Saturdays');
+    expect(inputs).toHaveLength(6);
     expect(inputs.join('')).not.toContain('canary');
 
     await backend.closeSession('voice-android-device', { writeUp: true });
-    expect(forks[3]).toEqual([undefined, undefined]);
-    expect(inputs[3]).toContain('personal call');
-    expect(inputs[3]).toContain(question);
-    expect(inputs[3]).not.toMatch(/dawn on Saturdays|Synthetic card|Old question|canary/);
+    expect(forks[6]).toEqual([undefined, undefined]);
+    expect(inputs[6]).toContain('personal call');
+    expect(inputs[6]).toContain(question);
+    expect(inputs[6]).not.toMatch(/dawn on Saturdays|Synthetic card|Old question|canary/);
     await backend.closeSession('ha-room', { writeUp: true });
-    expect(forks[4]).toEqual([undefined, undefined]);
-    expect(inputs[4]).toContain('household speaker');
-    expect(inputs[4]).toContain(question);
-    expect(inputs[4]).not.toMatch(/snapshot|1 of 2|dawn on Saturdays|canary/);
+    expect(forks[7]).toEqual([undefined, undefined]);
+    expect(inputs[7]).toContain('household speaker');
+    expect(inputs[7]).toContain('Speaker identity is unknown and may change at each turn');
+    expect(inputs[6]).not.toContain('Speaker identity is unknown');
+    expect(inputs[7]).toContain(question);
+    expect(inputs[7]).not.toMatch(/snapshot|1 of 2|dawn on Saturdays|canary/);
+    await backend.closeSession('chat-desktop', { writeUp: true });
+    expect(forks[8]).toEqual([undefined, undefined]);
+    expect(inputs[8]).toContain(question);
+    expect(inputs[8]).not.toMatch(/dawn on Saturdays|canary/);
     await expect(backend.converse({ sessionId: 'voice-android-device', text: question,
       meta: { surface: 'home-assistant', user: 'josh' } })).rejects.toThrow(/mismatched personal voice/);
   } finally {

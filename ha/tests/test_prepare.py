@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "custom_componen
 from prepare import send_prepare
 
 BASE_URL = "http://127.0.0.1:8484"
-HOUSE_META = {"surface": "home-assistant", "user": "josh"}
+HOUSE_META = {"surface": "home-assistant"}
 
 
 class FakePost:

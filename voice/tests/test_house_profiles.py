@@ -175,7 +175,7 @@ class HouseProfiles(unittest.TestCase):
             (request.consult_envelope(card, "summary", [("user", "prior")], "ask"),
              style + "\n", "f40bfc85b429759f0923336c8e20d2cc5a0a71a029e7a1f5d13d430b3ed0fa59"),
             # Keep it short and speakable ... the way you'd say them.
-            (daemon_prompt(), style, "6ee099378154e6410a255bc1b9ad6b823677a22b9b29a719b65d1cb35ef251fe"),
+            (daemon_prompt(), style, "371d74cb9ce1b1640ea0b3adee5cb973fe24056d83e77d4581e30acae9157dd5"),
         ):
             self.assertEqual(rendered.count(span), 1)
             rest = rendered.strip().replace(span, "")

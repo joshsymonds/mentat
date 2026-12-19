@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { writeUpPrompt, writeUpToolDecision, writeUpTranscriptPrompt } from '../src/writeup.ts';
+import { retainExchange, type WriteUpTurn, writeUpPrompt, writeUpToolDecision, writeUpTranscriptPrompt } from '../src/writeup.ts';
 import { turnPolicy } from '../src/policy.ts';
 import { nullLogger } from '../src/log.ts';
 import { MemoryStore } from '../src/memory.ts';
@@ -165,6 +165,24 @@ describe('write-up prompt', () => {
 });
 
 describe('writeup transcript prompt', () => {
+  it('bounds the newest complete exchanges by count and escaped UTF-8 bytes', () => {
+    const turns: WriteUpTurn[] = [];
+    for (let i = 0; i < 100; i++) retainExchange(turns, String(i), 'yes');
+    expect(turns.map(turn => turn.user)).toEqual(['92', '93', '94', '95', '96', '97', '98', '99']);
+    retainExchange(turns, 'silent', '  ');
+    retainExchange(turns, 'over after JSON escaping', '<'.repeat(2100));
+    retainExchange(turns, 'over after UTF-8 encoding', '🌳'.repeat(3072));
+    expect(turns).toHaveLength(8);
+    expect(turns[7]?.user).toBe('99');
+    for (let i = 0; i < 4; i++) retainExchange(turns, String(i), '<🌳'.repeat(500));
+    expect(turns.map(turn => turn.user)).toEqual(['2', '3']);
+    const prompt = writeUpTranscriptPrompt('a'.repeat(16384), 't'.repeat(50000), turns);
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(32768);
+    const encoded = prompt.split('<conversation-transcript>\n')[1]?.split('\n</conversation-transcript>')[0] ?? '';
+    expect(Buffer.byteLength(encoded)).toBeLessThanOrEqual(12288);
+    expect(JSON.parse(encoded)).toEqual(turns);
+  });
+
   it('writeup transcript prompt passes only answered turns as escaped data', () => {
     const prompt = writeUpTranscriptPrompt('synthetic index', '', [
       { user: 'synthetic answered utterance', reply: 'synthetic answered reply' },

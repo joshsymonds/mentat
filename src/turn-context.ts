@@ -6,6 +6,11 @@ import type { Turn } from './backend.ts';
 // the current question. None of that surrounding text is a search query.
 export function recallQuestion(turn: Turn): string | undefined {
   const { sessionId, meta, text } = turn;
+  if ((sessionId.startsWith('ha-') && meta?.surface === 'home-assistant') ||
+      (sessionId.startsWith('chat-') && meta?.surface === 'chat')) {
+    const question = text.trim();
+    return question && question.length <= 500 && !/[\r\n]/.test(question) ? question : undefined;
+  }
   if (!sessionId.startsWith('voice-android-') || meta?.surface !== 'voice' ||
       meta.user !== 'josh' || meta.voice_mode !== 'normal') return undefined;
   const parts = text.split('\n\nQuestion:\n');

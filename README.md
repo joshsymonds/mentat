@@ -81,18 +81,32 @@ devices with readings from the last five minutes contribute. A count covers
 reporting entities and can be incomplete. The snapshot grants no permissions.
 The experimental duplex path does not send these observations.
 
-On a personal call prestarted at token issuance, normal voice questions can
-retrieve up to four dated everyday facts. A name, alias or two distinct topic
-terms can match. Only the current question drives the search. Driving calls,
-other voice modes and ambiguous question boundaries skip it. The daemon waits
-up to 75 ms and continues without results on failure. Matching uses local
-text processing. The selected facts travel to the configured upstream model
-with the question. No additional generation request is made.
+Ordinary Assist sessions (`ha-`), prestarted phone or desktop voice calls
+(`voice-android-`) and text chats (`chat-` with surface `chat`) can use the same
+everyday facts. The daemon never loads the whole index into a conversation's
+system prompt. Only the current question drives automatic recall. A named
+question needs a matching fact unless it explicitly asks for an overview.
+An unnamed topic needs two distinct terms in the same fact. Routine controls,
+driving calls, nonstandard voice modes and unclear question boundaries skip
+retrieval. The daemon waits up to 75 ms. Neither private records nor other
+devices' transcripts are searched. Matching uses local text processing and
+passes selected facts to the configured upstream model.
 
-Household and recall-enabled personal voice write-ups use completed exchanges.
-They omit the injected context and skip ambiguous personal questions. A
-forget prevents fresh retrieval of a removed fact. Earlier turns can still
-contain it in the active model conversation or saved session history.
+The daemon measures text after formatting, in UTF-8 bytes.
+
+| Input | Maximum | At the limit |
+| --- | --- | --- |
+| System instructions including surface and HA reference | 32 KiB | Omit the optional reference first. Reject oversized required instructions. |
+| Each user message including context | 32 KiB | Omit optional context first. Return HTTP 413 for an oversized question. |
+| Automatic recall | 2 facts and 1 KiB per request, 4 KiB per live child | Omit repeat payloads and skip results that do not fit. |
+| Retained exchanges for a transcript write-up | 8 exchanges and 12 KiB | Keep complete recent exchanges including JSON escaping. |
+| Each background memory write-up message | 32 KiB | Skip an oversized write-up. |
+
+These limits cover Mentat's own prompts. Claude manages accumulated session
+history and tool results separately. Memory maintenance can still consult
+the index to avoid duplicate records. Transcript write-ups exclude injected
+context. A forget stops new retrieval of a removed fact. Earlier turns may
+still contain it in model or saved session history.
 
 The internal topic handoff is disabled in the daemon. It holds one explicit
 topic label in memory for up to 36 hours. A fresh session can consume it once

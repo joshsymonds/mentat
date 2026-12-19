@@ -167,7 +167,7 @@ describe('personal voice context', () => {
     await backend.close();
   });
 
-  it('skips forged labels, shared rooms, driving, interpreter and ambiguous question boundaries', async () => {
+  it('skips forged voice labels, multiline room input, driving, interpreter and ambiguous boundaries', async () => {
     const recall = vi.fn().mockResolvedValue('should never appear');
     const { backend, fake } = setup(recall);
     await collect(await backend.converse({ sessionId: 'voice-android-unknown', meta, text }));
@@ -187,6 +187,19 @@ describe('personal voice context', () => {
     ]) await collect(await backend.converse({ sessionId, ...t }));
     expect(recall).not.toHaveBeenCalled();
     expect(JSON.stringify(fake.inputs)).not.toContain('should never appear');
+    await backend.close();
+  });
+
+  it('bounds cumulative recall per child, ignores exact repeats and admits updated facts', async () => {
+    const recall = vi.fn((q: string) => Promise.resolve(q.padEnd(1024, 'x')));
+    const { backend, fake } = setup(recall);
+    await backend.prestartVoiceSession(sessionId);
+    for (const question of ['orchard', 'orchard', 'garden', 'market', 'cafe', 'bistro']) {
+      await collect(await backend.converse({ sessionId, meta, text: 'card\n\nQuestion:\n' + question }));
+    }
+    expect(recall).toHaveBeenCalledTimes(5);
+    const messages = fake.inputs.map(input => JSON.stringify(input.message.content));
+    expect(messages.map(message => message.includes('xxxx'))).toEqual([true, false, true, true, true, false]);
     await backend.close();
   });
 
@@ -1191,98 +1204,58 @@ describe('ClaudeCode turns', () => {
     expect(fake.optionsSeen[0]?.systemPrompt).toBeUndefined();
   });
 
-  it('awaits a fresh everyday index and appends it after surface context', async () => {
-    let resolveIndex: ((value: string) => void) | undefined;
-    const index = new Promise<string>((resolve) => { resolveIndex = resolve; });
-    const memory = { index: vi.fn(() => index) };
-    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
-    const backend = new ClaudeCode(makeConfig({
-      queryFn: fake.fn,
-      systemPrompt: 'be helpful',
-      memory,
-    }));
-    const stream = backend.converse({
-      sessionId: 's1',
-      text: 'hi',
-      meta: { surface: 'voice', user: 'josh' },
-    });
-    expect(fake.calls).toBe(0);
-    resolveIndex?.('## People\n- Rowan — likes tea [rowan]\n');
-    await collect(await stream);
-    expect(memory.index).toHaveBeenCalledOnce();
-    expect(fake.optionsSeen[0]?.systemPrompt).toBe(
-      'be helpful\n\nSession surface: voice (user: josh)\n\nEveryday memory index:\n## People\n- Rowan — likes tea [rowan]\n',
-    );
-  });
-
-  it('uses explicit empty-index wording and leaves an unconfigured prompt absent', async () => {
-    const emptyStore = { index: vi.fn(() => Promise.resolve('')) };
-    const emptyFake = fakeQuery(() => [resultMsg('u1', 'ok')]);
-    const configured = new ClaudeCode(makeConfig({
-      queryFn: emptyFake.fn,
-      systemPrompt: 'be helpful',
-      memory: emptyStore,
-    }));
-    await collect(await configured.converse({
-      sessionId: 'empty',
-      text: 'hi',
-      meta: { surface: 'chat' },
-    }));
-    expect(emptyFake.optionsSeen[0]?.systemPrompt).toBe(
-      'be helpful\n\nSession surface: chat\n\nEveryday memory index:\nNo everyday memories yet.',
-    );
-
-    const noPromptFake = fakeQuery(() => [resultMsg('u2', 'ok')]);
-    const unusedStore = { index: vi.fn(() => Promise.resolve('## People\n- private [x]')) };
-    const noPrompt = new ClaudeCode(makeConfig({
-      queryFn: noPromptFake.fn,
-      memory: unusedStore,
-    }));
-    await collect(await noPrompt.converse({ sessionId: 'no-prompt', text: 'hi' }));
-    expect(noPromptFake.optionsSeen[0]?.systemPrompt).toBeUndefined();
-    expect(unusedStore.index).not.toHaveBeenCalled();
-  });
-
-  it('logs index failures and spawns without an index section', async () => {
-    const errorLog = vi.fn();
-    const logger = { ...nullLogger, error: errorLog };
-    const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
-    const backend = new ClaudeCode(makeConfig({
-      queryFn: fake.fn,
-      logger,
-      systemPrompt: 'be helpful',
-      memory: { index: vi.fn(() => Promise.reject(new Error('private path details'))) },
-    }));
-    await collect(await backend.converse({ sessionId: 's1', text: 'hi' }));
-    expect(fake.optionsSeen[0]?.systemPrompt).toBe('be helpful');
-    expect(errorLog).toHaveBeenCalledWith('claudecode: memory index unavailable', {
-      session_id: 's1',
-      error: 'Error: private path details',
-    });
-  });
-
-  it('refreshes the index when a dead child is respawned', async () => {
-    const memory = { index: vi.fn().mockResolvedValueOnce('index first').mockResolvedValueOnce('index second') };
-    const fake = fakeQuery((turn) => [resultMsg('cli-uuid', turn === 0 ? 'first' : 'second')], 1);
-    const backend = new ClaudeCode(makeConfig({
-      queryFn: fake.fn,
-      systemPrompt: 'prompt',
-      memory,
-    }));
-    await collect(await backend.converse({ sessionId: 's1', text: 'one' }));
-    await collect(await backend.converse({ sessionId: 's1', text: 'two' }));
+  it.each(['voice', 'chat', 'home-assistant'])('never preloads an everyday index on %s, including respawns', async surface => {
+    const memory = { index: vi.fn().mockResolvedValue('unrelated canary') };
+    const fake = fakeQuery(() => [resultMsg('cli-uuid', 'ok')], 1);
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn, systemPrompt: 'prompt', memory }));
+    for (const text of ['hello', 'hi again']) {
+      await collect(await backend.converse({ sessionId: 's1', text, meta: { surface } }));
+    }
     expect(fake.calls).toBe(2);
-    expect(memory.index).toHaveBeenCalledTimes(2);
-    expect(fake.optionsSeen.map((options) => options.systemPrompt)).toEqual([
-      'prompt\n\nEveryday memory index:\nindex first',
-      'prompt\n\nEveryday memory index:\nindex second',
-    ]);
+    expect(memory.index).not.toHaveBeenCalled();
+    for (const options of fake.optionsSeen) expect(options.systemPrompt).toBe(`prompt\n\nSession surface: ${surface}`);
+    expect(JSON.stringify(fake.inputs)).not.toContain('canary');
+    await backend.close();
+  });
+
+  it('leaves an unconfigured prompt absent and never opens memory for an unrelated turn', async () => {
+    const fake = fakeQuery(() => [resultMsg('u2', 'ok')]);
+    const memory = { index: vi.fn().mockRejectedValue(new Error('private details')) };
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn, memory }));
+    await collect(await backend.converse({ sessionId: 'no-prompt', text: 'hi' }));
+    expect(fake.optionsSeen[0]?.systemPrompt).toBeUndefined();
+    expect(memory.index).not.toHaveBeenCalled();
+    await backend.close();
+  });
+
+  it('keeps required instructions intact, omits an oversized reference and refuses oversized instructions', () => {
+    const prompt = '🌳'.repeat(8192);
+    expect(buildOptions(makeConfig({ systemPrompt: prompt }), () => null,
+      undefined, undefined, undefined, 'optional').systemPrompt).toBe(prompt);
+    expect(() => buildOptions(makeConfig({ systemPrompt: prompt + '!' }), () => null))
+      .toThrow(/byte limit/);
+  });
+
+  it('preserves a full-size question, suppresses oversized recall, and refuses an oversized turn', async () => {
+    const fake = fakeQuery(() => [resultMsg('u2', 'ok')]);
+    const recall = vi.fn().mockResolvedValue('🌳'.repeat(257));
+    const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn,
+      memory: { index: vi.fn(), recall } }));
+    const sessionId = 'ha-budget';
+    const meta = { surface: 'home-assistant', area: 'Hall' };
+    const text = '🫐'.repeat(8192);
+    await expect(backend.converse({ sessionId, meta, text: text + 'x' })).rejects.toThrow(/byte limit/);
+    expect(fake.calls).toBe(0);
+    await collect(await backend.converse({ sessionId, meta, text }));
+    await collect(await backend.converse({ sessionId, meta, text: 'Apple orchard?' }));
+    expect(recall).toHaveBeenCalledExactlyOnceWith('Apple orchard?');
+    expect(fake.inputs[0]?.message.content).toEqual([{ type: 'text', text }]);
+    expect(fake.inputs[1]?.message.content).toEqual([{ type: 'text', text: '[spoken in: Hall]\nApple orchard?' }]);
+    await backend.close();
   });
 
   it('single-flights concurrent child creation for one session', async () => {
-    let resolveIndex: ((value: string) => void) | undefined;
-    const index = new Promise<string>((resolve) => { resolveIndex = resolve; });
-    const memory = { index: vi.fn(() => index) };
+    const memory = { index: vi.fn(() => new Promise<string>(() => undefined)) };
     const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
     const backend = new ClaudeCode(makeConfig({
       queryFn: fake.fn,
@@ -1296,18 +1269,15 @@ describe('ClaudeCode turns', () => {
       meta: { surface: 'voice', user: 'josh' },
     });
     const prestart = backend.prestartVoiceSession('shared');
-    resolveIndex?.('current index');
     await collect(await conversation);
     await expect(prestart).resolves.toBe(true);
-    expect(memory.index).toHaveBeenCalledOnce();
+    expect(memory.index).not.toHaveBeenCalled();
     expect(fake.calls).toBe(1);
     await backend.close();
   });
 
   it('counts pending child starts against maxSessions', async () => {
-    let resolveIndex: ((value: string) => void) | undefined;
-    const index = new Promise<string>((resolve) => { resolveIndex = resolve; });
-    const memory = { index: vi.fn(() => index) };
+    const memory = { index: vi.fn(() => new Promise<string>(() => undefined)) };
     const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
     const backend = new ClaudeCode(makeConfig({
       queryFn: fake.fn,
@@ -1317,22 +1287,15 @@ describe('ClaudeCode turns', () => {
     }));
     const first = backend.converse({ sessionId: 'first', text: 'hi' });
     const second = backend.converse({ sessionId: 'second', text: 'hi' });
-    resolveIndex?.('current index');
     await collect(await first);
     await expect(second).rejects.toBeInstanceOf(AtCapacityError);
     expect(fake.calls).toBe(1);
-    expect(memory.index).toHaveBeenCalledOnce();
+    expect(memory.index).not.toHaveBeenCalled();
     await backend.close();
   });
 
-  it('closes a session whose memory index is still loading', async () => {
-    let resolveIndex: ((value: string) => void) | undefined;
-    const indexPromise = new Promise<string>((resolve) => { resolveIndex = resolve; });
-    const memory = {
-      index: vi.fn()
-        .mockImplementationOnce(() => indexPromise)
-        .mockResolvedValue('next index'),
-    };
+  it('closes a session while the child is still starting', async () => {
+    const memory = { index: vi.fn(() => new Promise<string>(() => undefined)) };
     const fake = fakeQuery(() => [resultMsg('u1', 'ok')]);
     const backend = new ClaudeCode(makeConfig({
       queryFn: fake.fn,
@@ -1352,20 +1315,18 @@ describe('ClaudeCode turns', () => {
     await Promise.resolve();
     expect(closeFinished).toBe(false);
 
-    resolveIndex?.('first index');
     await closing;
     await first;
     expect(fake.calls).toBe(1);
 
     await collect(await backend.converse({ sessionId: 's2', text: 'second' }));
     expect(fake.calls).toBe(2);
-    expect(memory.index).toHaveBeenCalledTimes(2);
+    expect(memory.index).not.toHaveBeenCalled();
     await backend.close();
   });
 
-  it('loads the index before prestarting a voice child', async () => {
-    let resolveIndex: ((value: string) => void) | undefined;
-    const memory = { index: vi.fn(() => new Promise<string>((resolve) => { resolveIndex = resolve; })) };
+  it('does not block a voice prestart on the memory store', async () => {
+    const memory = { index: vi.fn(() => new Promise<string>(() => undefined)) };
     const fake = fakeQuery(() => []);
     const backend = new ClaudeCode(makeConfig({
       queryFn: fake.fn,
@@ -1375,10 +1336,10 @@ describe('ClaudeCode turns', () => {
     }));
     const prestart = backend.prestartVoiceSession('voice');
     expect(fake.calls).toBe(0);
-    resolveIndex?.('voice index');
     await expect(prestart).resolves.toBe(true);
+    expect(memory.index).not.toHaveBeenCalled();
     expect(fake.optionsSeen[0]?.systemPrompt).toBe(
-      'voice prompt\n\nSession surface: voice (user: josh)\n\nEveryday memory index:\nvoice index',
+      'voice prompt\n\nSession surface: voice (user: josh)',
     );
     await backend.close();
   });
@@ -1989,7 +1950,7 @@ describe('idle memory write-up fork', () => {
       resume: 'original-cli-uuid',
       forkSession: true,
       model: 'synthetic-model',
-      systemPrompt: 'synthetic system prompt\n\nEveryday memory index:\nsynthetic memory index',
+      systemPrompt: 'synthetic system prompt',
       settingSources: [],
       skills: [],
       strictMcpConfig: true,
@@ -2052,7 +2013,7 @@ describe('idle memory write-up fork', () => {
       cost_usd: 0.01,
       cache_read_input_tokens: 0,
     }));
-    expect(memory.index).toHaveBeenCalledTimes(2);
+    expect(memory.index).toHaveBeenCalledOnce();
     expect(memory.tombstones).toHaveBeenCalledTimes(3);
 
     const next = await collect(await backend.converse({ sessionId: 'synthetic-session', text: 'another synthetic turn' }));

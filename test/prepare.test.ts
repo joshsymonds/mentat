@@ -128,9 +128,9 @@ describe('ClaudeCode prepare', () => {
     const fake = fakeChildren();
     const backend = prepareBackend({ queryFn: fake.fn, systemPrompt: 'synthetic prompt' });
     await backend.prepare({ meta: HOUSE });
-    expect(fake.children[0]?.options.systemPrompt).toContain(
-      'Session surface: home-assistant (user: josh)',
-    );
+    const prompt = fake.children[0]?.options.systemPrompt;
+    expect(prompt).toContain('Session surface: home-assistant');
+    expect(prompt).not.toContain('user: josh');
     await backend.close();
   });
 
@@ -158,21 +158,15 @@ describe('ClaudeCode prepare', () => {
   });
 
   it('prepare: a home-assistant turn that arrives while the spawn is in flight adopts it without a second spawn', async () => {
-    let releaseIndex: ((index: string) => void) | undefined;
-    const indexGate = new Promise<string>((resolve) => {
-      releaseIndex = resolve;
-    });
     const fake = fakeChildren();
     const backend = prepareBackend({
       queryFn: fake.fn,
       systemPrompt: 'synthetic prompt',
-      memory: { index: () => indexGate },
     });
     const preparing = backend.prepare({ meta: HOUSE });
-    // The spawn is held on the memory index, so it is still in flight.
+    // Spawn yields while obtaining the optional HA reference.
     expect(fake.children).toHaveLength(0);
     const streaming = backend.converse({ sessionId: 'ha-1', text: 'synthetic in-flight line', meta: HOUSE });
-    releaseIndex?.('synthetic index');
     await preparing;
     const events = await collect(await streaming);
     expect(fake.children).toHaveLength(1);
