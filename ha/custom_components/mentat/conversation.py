@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
+import logging
 from typing import Any, Literal
 
 import aiohttp
@@ -25,7 +27,10 @@ from .followup import FollowupTracker, decide_continue, media_player_active
 from .meta import build_turn_meta, resolve_satellite
 from .prepare import send_prepare
 from .reply import silent_result
+from .room_state import room_state
 from .stream import LineSplitter, TurnError, wire_line_to_delta
+
+_LOGGER = logging.getLogger(__name__)
 
 # A turn legitimately runs for minutes while the daemon uses tools; only the
 # connect and the gap between chunks are bounded.
@@ -85,23 +90,41 @@ class MentatConversationEntity(
     ) -> conversation.ConversationResult:
         """Stream one daemon turn into the chat log."""
         session = aiohttp_client.async_get_clientsession(self.hass)
-        entities = entity_registry.async_get(self.hass)
-        devices = device_registry.async_get(self.hass)
-        areas = area_registry.async_get(self.hass)
-        satellite = resolve_satellite(
-            user_input.satellite_id, user_input.device_id, entities, devices, areas
-        )
-        body = {
-            "session_id": SESSION_PREFIX + chat_log.conversation_id,
-            "text": user_input.text,
-            "meta": build_turn_meta(
+        meta = dict(TURN_META)
+        satellite = None
+        try:
+            entities = entity_registry.async_get(self.hass)
+            devices = device_registry.async_get(self.hass)
+            areas = area_registry.async_get(self.hass)
+            meta = build_turn_meta(
                 TURN_META,
                 user_input.device_id,
                 user_input.satellite_id,
                 entities,
                 devices,
                 areas,
-            ),
+            )
+            satellite = resolve_satellite(
+                user_input.satellite_id, user_input.device_id, entities, devices, areas
+            )
+            snapshot = room_state(
+                self.hass,
+                satellite,
+                user_input.satellite_id,
+                user_input.device_id,
+                entities,
+                devices,
+                datetime.now(timezone.utc),
+            )
+            if snapshot is not None:
+                meta["room_state"] = snapshot
+        except Exception:
+            # Context is advisory. Never log registry values or exception text.
+            _LOGGER.debug("Skipping unavailable room context")
+        body = {
+            "session_id": SESSION_PREFIX + chat_log.conversation_id,
+            "text": user_input.text,
+            "meta": meta,
             "effort": TURN_EFFORT,
         }
         spoken: list[str] = []
@@ -136,17 +159,23 @@ class MentatConversationEntity(
                 continue_conversation=silent.continue_conversation,
             )
         result = conversation.async_get_result_from_chat_log(user_input, chat_log)
+        try:
+            # Recheck after the reply. The coarse, exposed-only snapshot
+            # cannot tell us whether it's safe to reopen the microphone.
+            blocked = satellite is None or media_player_active(
+                satellite,
+                entities.entities.values(),
+                devices,
+                self.hass.states.get,
+            )
+        except Exception:
+            blocked = True
         result.continue_conversation = decide_continue(
             "".join(spoken),
             user_input.text,
             chat_log.conversation_id,
             self._followups,
-            media_player_active(
-                satellite,
-                entities.entities.values(),
-                devices,
-                self.hass.states.get,
-            ),
+            blocked,
         )
         return result
 
