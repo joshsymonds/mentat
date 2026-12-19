@@ -9,14 +9,22 @@ class WakeClient internal constructor(private val http: MentatHttp) {
     constructor(baseUrl: String, deviceToken: String) : this(MentatHttp(baseUrl, deviceToken))
 
     /** Blocking. Only an explicit win for this claim may start voice. */
-    fun claim(id: String, confidence: Float, active: Boolean, headset: Boolean): Boolean {
+    fun claim(
+        id: String,
+        confidence: Float,
+        active: Boolean,
+        headset: Boolean,
+        quality: Int? = null,
+    ): Boolean {
         if (!http.registered || !WAKE_ID.matches(id) || confidence !in 0f..1f) return false
+        if (quality != null && quality !in 0..100) return false
         return try {
             val body = JSONObject()
                 .put("id", id)
                 .put("confidence", confidence.toDouble())
                 .put("active", active)
                 .put("headset", headset)
+                .putOpt("quality", quality)
                 .toString().toByteArray(Charsets.UTF_8)
             val connection = http.open("/v1/wake/claim", TIMEOUT_MILLIS, TIMEOUT_MILLIS)
             try {

@@ -125,10 +125,8 @@ open class WakeListenerService : Service() {
             },
             detect = { audio.detect(::configured) },
             claim = { id, hit ->
-                // Let the room verifier finish before a background phone competes.
-                if (!hit.headset && !hit.active) delay(350)
                 runInterruptible(Dispatchers.IO) {
-                    if (configured() && client.claim(id, hit.confidence, hit.active, hit.headset)) {
+                    if (configured() && client.claim(id, hit.confidence, hit.active, hit.headset, hit.quality)) {
                         HttpTokenEndpoint(base, deviceToken = token, wakeId = id)
                     } else {
                         null
@@ -260,7 +258,12 @@ internal fun validWakeSettings(base: String, token: String): Boolean =
             uri.query == null && uri.fragment == null
     }.getOrDefault(false)
 
-internal data class WakeDetection(val confidence: Float, val active: Boolean, val headset: Boolean)
+internal data class WakeDetection(
+    val confidence: Float,
+    val active: Boolean,
+    val headset: Boolean,
+    val quality: Int? = null,
+)
 
 /** Only claim metadata leaves the detector. A successful claim returns the
  * token endpoint bound to that exact claim and device. */
@@ -386,9 +389,13 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
             check(recorder.state == AudioRecord.STATE_INITIALIZED)
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            val quality = WakeQuality()
             val confidence = readWakeFrames(
                 read = { recorder.read(it, 0, it.size, AudioRecord.READ_NON_BLOCKING) },
-                process = model::process,
+                process = { samples, count ->
+                    quality.add(samples, count)
+                    model.process(samples, count)
+                },
                 available = {
                     configured() && available(recording = true) &&
                         recorder.activeRecordingConfiguration?.isClientSilenced != true
@@ -399,7 +406,7 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
             val active = power.isInteractive && !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
             val headset = isHeadset(recorder.routedDevice?.type) ||
                 audio.getAudioDevicesForAttributes(ASSISTANT).any { isHeadset(it.type) }
-            WakeDetection(confidence, active, headset)
+            WakeDetection(confidence, active, headset, quality.score())
         } finally {
             try {
                 recorder.release()
