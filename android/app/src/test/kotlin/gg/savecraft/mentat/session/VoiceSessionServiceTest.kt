@@ -17,6 +17,7 @@ import gg.savecraft.mentat.core.TokenEndpoint
 import gg.savecraft.mentat.core.TokenFetchException
 import gg.savecraft.mentat.core.TokenGrant
 import gg.savecraft.mentat.core.TranscriptSegment
+import gg.savecraft.mentat.core.WakeVerdict
 import java.util.Collections
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
@@ -571,6 +572,7 @@ class WakeListenerTest {
         var reads = 0
         val sizes = mutableListOf<Int>()
         val result = readWakeFrames(
+            clip = WakeClip(),
             read = { frame ->
                 buffer = frame
                 frame[0] = 123
@@ -599,6 +601,7 @@ class WakeListenerTest {
     fun lostAudioDiscardsTheHitAndStalledReadsAreBounded() = runTest {
         var free = true
         val result = readWakeFrames(
+            clip = WakeClip(),
             read = { 12 },
             process = { _, _ ->
                 free = false
@@ -610,7 +613,7 @@ class WakeListenerTest {
         assertNull(result)
         for (code in listOf(-6, 0)) {
             val error = runCatching {
-                readWakeFrames({ code }, { _, _ -> error("invalid PCM") }, { true }, { currentTime })
+                readWakeFrames({ code }, { _, _ -> error("invalid PCM") }, { true }, WakeClip(), { currentTime })
             }.exceptionOrNull()
             assertTrue(error is IllegalStateException)
         }
@@ -647,10 +650,9 @@ class WakeListenerTest {
                 assertEquals(4, UUID.fromString(id).version())
                 assertEquals(id, UUID.fromString(id).toString())
                 ids += id
-                if (ids.size == 2) grant else null
+                WakeVerdict(id, won = ids.size == 2)
             },
-            converse = { id, endpoint ->
-                assertSame(grant, endpoint)
+            converse = { id ->
                 calls += id
                 finish.await()
             },
@@ -677,12 +679,12 @@ class WakeListenerTest {
             serviceScope = backgroundScope,
             available = { true },
             detect = { hit },
-            claim = { _, _ ->
+            claim = { id, _ ->
                 requests++
                 withContext(NonCancellable) { delay(10_000) }
-                grant
+                WakeVerdict(id, won = true)
             },
-            converse = { _, _ -> calls++ },
+            converse = { calls++ },
         )
         backgroundScope.launch { loop.run() }
         advanceTimeBy(10_000)
@@ -703,11 +705,11 @@ class WakeListenerTest {
                 recordings++
                 hit
             },
-            claim = { _, _ ->
+            claim = { id, _ ->
                 free = false
-                grant
+                WakeVerdict(id, won = true)
             },
-            converse = { _, _ -> throw AssertionError("stole audio") },
+            converse = { throw AssertionError("stole audio") },
         )
         backgroundScope.launch { loop.run() }
         advanceTimeBy(5_000)
@@ -733,7 +735,7 @@ class WakeListenerTest {
                 }
             },
             claim = { _, _ -> throw AssertionError("invalid detection claimed") },
-            converse = { _, _ -> throw AssertionError("invalid detection won") },
+            converse = { throw AssertionError("invalid detection won") },
         )
         val error = runCatching { loop.run() }.exceptionOrNull()
         assertEquals("recorder unavailable", error?.message)
@@ -778,11 +780,11 @@ class WakeListenerTest {
             serviceScope = backgroundScope,
             available = { true },
             detect = { hit },
-            claim = { _, _ ->
+            claim = { id, _ ->
                 withContext(NonCancellable) { delay(1_500) }
-                grant
+                WakeVerdict(id, won = true)
             },
-            converse = { _, _ -> throw AssertionError("stale claim honored") },
+            converse = { throw AssertionError("stale claim honored") },
         )
         backgroundScope.launch { mic.listen { loop.run() } }
         runCurrent()
