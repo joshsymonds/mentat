@@ -928,7 +928,7 @@ describe('POST /mcp', () => {
       method: 'POST',
       body: JSON.stringify({ id: firstCommand.id, status: 'error', detail: 'location unavailable' }),
     });
-    expect(textContent((await unavailable) as unknown)).toContain('ask roughly where Josh is');
+    expect(textContent((await unavailable) as unknown)).toContain('ask roughly where the caller is');
     expect(placesFetch).not.toHaveBeenCalled();
 
     const withLocality = client.callTool({ name: 'find_places', arguments: { query: 'coffee', locality: 'Beaverton' } });

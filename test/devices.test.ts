@@ -16,7 +16,7 @@ const hour = 3_600_000;
 
 function registry() {
   const devices = new DeviceRegistry([first, second, house], nullLogger);
-  onTestFinished(() => devices.close());
+  onTestFinished(() => { devices.close(); });
   return devices;
 }
 
@@ -81,7 +81,7 @@ describe('device credentials', () => {
   it('accepts only the exact bearer header and snapshots credential-free identities', () => {
     const config = { ...first };
     const devices = new DeviceRegistry([config, second, house], nullLogger);
-    onTestFinished(() => devices.close());
+    onTestFinished(() => { devices.close(); });
     config.owner = second.owner;
     config.token = second.token;
     for (const { id, kind, owner, token } of [first, second, house]) {

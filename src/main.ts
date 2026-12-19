@@ -10,6 +10,7 @@ import { loadConfig } from './config.ts';
 import { startJanitor } from './janitor.ts';
 import { jsonLogger } from './log.ts';
 import { MemoryStore } from './memory.ts';
+import { loadPhones, phoneIngress } from './phone-hub.ts';
 import { PhoneBridge } from './phone.ts';
 import { turnPolicy } from './policy.ts';
 import { SessionTracker, createHandler } from './server.ts';
@@ -20,6 +21,7 @@ const logger = jsonLogger();
 let exitCode = 0;
 try {
   const config = loadConfig(process.env);
+  const phones = loadPhones(process.env, logger);
   const memory = config.memoryDir === undefined
     ? undefined
     : new MemoryStore({
@@ -28,6 +30,7 @@ try {
     });
   const backend: ClaudeCode = new ClaudeCode({
     bin: config.bin,
+    ...(phones && { devices: phones.devices }),
     policy: turnPolicy(logger),
     logger,
     maxSessions: config.maxSessions,
@@ -58,7 +61,10 @@ try {
       fetch: globalThis.fetch,
     },
   };
-  const server = createServer(createHandler(backend, tracker, logger, issuer, mcp));
+  const handler = createHandler(backend, tracker, logger, issuer, mcp, phones);
+  const server = createServer(handler);
+  const phoneServer = phones && createServer(phoneIngress(phones, handler));
+  phoneServer?.listen(8487, '127.0.0.1');
   const stopJanitor = startJanitor(tracker, backend, config.sessionTtlMs, logger);
 
   server.listen(config.listen.port, config.listen.host, () => {
@@ -70,7 +76,9 @@ try {
   const shutdown = (): void => {
     logger.info('shutting down');
     stopJanitor();
+    phoneServer?.close();
     bridge.close();
+    phones?.close();
     server.close(() => {
       void backend.close().finally(() => {
         process.exit(exitCode);

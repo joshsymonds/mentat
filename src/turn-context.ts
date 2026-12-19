@@ -12,7 +12,7 @@ export function recallQuestion(turn: Turn): string | undefined {
     return question && question.length <= 500 && !/[\r\n]/.test(question) ? question : undefined;
   }
   if (!sessionId.startsWith('voice-android-') || meta?.surface !== 'voice' ||
-      meta.user !== 'josh' || meta.voice_mode !== 'normal') return undefined;
+      (meta.user !== 'josh' && meta.user !== 'justin') || meta.voice_mode !== 'normal') return undefined;
   const parts = text.split('\n\nQuestion:\n');
   if (parts.length !== 2) return undefined;
   const question = parts[1]?.trim();

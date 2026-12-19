@@ -135,6 +135,11 @@ open class AssistActivity : ComponentActivity() {
                     muted = !micEnabled,
                     settings = settings,
                     onMuteChanged = { muted -> service?.mute(muted) },
+                    onDeviceSetup = {
+                        endVoiceSession()
+                        startActivity(Intent(this, DeviceSetupActivity::class.java))
+                        finish()
+                    },
                     onEnd = {
                         endVoiceSession()
                         finish()

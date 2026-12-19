@@ -97,6 +97,8 @@ open class WakeListenerService : Service() {
                 listen()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: LinkageError) {
+                Log.w(TAG, "Wake engine unavailable for this phone")
             } catch (_: Exception) {
                 Log.w(TAG, "Unable to continue wake listening")
             } finally {
@@ -107,12 +109,14 @@ open class WakeListenerService : Service() {
 
     protected open suspend fun listen() {
         val settings = AppSettings(this)
-        val base = settings.tokenEndpointUrl
-        val token = checkNotNull(settings.deviceToken)
+        val revision = AppSettings.changes.value
+        val endpoint = checkNotNull(settings.endpoint)
+        val base = endpoint.baseUrl
+        val token = checkNotNull(endpoint.deviceToken)
         require(validWakeSettings(base, token))
         val client = WakeClient(base, token)
         val audio = WakeAudio(this)
-        fun configured() = settings.deviceToken == token && settings.tokenEndpointUrl == base
+        fun configured() = AppSettings.changes.value == revision
         val loop = WakeListener(
             serviceScope = serviceScope,
             available = {
@@ -121,6 +125,8 @@ open class WakeListenerService : Service() {
             },
             detect = { audio.detect(::configured) },
             claim = { id, hit ->
+                // Let the room verifier finish before a background phone competes.
+                if (!hit.headset && !hit.active) delay(350)
                 runInterruptible(Dispatchers.IO) {
                     if (configured() && client.claim(id, hit.confidence, hit.active, hit.headset)) {
                         HttpTokenEndpoint(base, deviceToken = token, wakeId = id)
@@ -131,11 +137,16 @@ open class WakeListenerService : Service() {
             },
             converse = ::converse,
         )
+        val settingsWatch = serviceScope.launch {
+            AppSettings.changes.first { it != revision }
+            shutdown()
+        }
         try {
             voiceMicrophone.listen {
                 whileAwake { loop.run() }
             }
         } finally {
+            settingsWatch.cancel()
             audio.close()
         }
     }

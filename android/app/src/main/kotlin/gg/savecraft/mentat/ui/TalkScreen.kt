@@ -42,6 +42,7 @@ fun TalkScreen(
     settings: AppSettings,
     onMuteChanged: (Boolean) -> Unit,
     onEnd: () -> Unit,
+    onDeviceSetup: () -> Unit,
 ) {
     var editingSettings by remember { mutableStateOf(false) }
     var endpointUrl by remember { mutableStateOf(settings.tokenEndpointUrl) }
@@ -70,6 +71,7 @@ fun TalkScreen(
                 style = MaterialTheme.typography.titleMedium,
             )
             if (editingSettings) {
+                TextButton(onClick = onDeviceSetup) { Text("This phone and Hey Google") }
                 OutlinedTextField(
                     value = endpointUrl,
                     onValueChange = { endpointUrl = it },

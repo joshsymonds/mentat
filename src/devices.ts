@@ -49,6 +49,8 @@ class DeviceBridge extends PhoneBridge {
 interface Binding {
   device: Device;
   route: string;
+  wake: boolean;
+  driving: boolean;
   expiresAt: number;
   timer: NodeJS.Timeout;
 }
@@ -91,7 +93,7 @@ export class DeviceRegistry {
   }
 
   /** Only the immutable identity issued by this registry can authorize a binding. */
-  bind(sessionId: string, device: Device): string {
+  bind(sessionId: string, device: Device, wake = false, driving = false): string {
     if (typeof sessionId !== 'string' || !voiceSession.test(sessionId) ||
         this.#phones.get(device.id)?.device !== device) {
       throw new Error('invalid phone session');
@@ -108,9 +110,9 @@ export class DeviceRegistry {
     if (this.#routes.has(key) || this.#tokens.has(key)) throw new Error('route collision');
     // Drop unused routes even while idle. Lookups also enforce the deadline
     // synchronously in case the event loop has not run the timer yet.
-    const timer = setTimeout(() => this.release(sessionId), ROUTE_TTL_MS);
+    const timer = setTimeout(() => { this.release(sessionId); }, ROUTE_TTL_MS);
     timer.unref();
-    this.#sessions.set(sessionId, { device, route, expiresAt: now + ROUTE_TTL_MS, timer });
+    this.#sessions.set(sessionId, { device, route, wake, driving, expiresAt: now + ROUTE_TTL_MS, timer });
     this.#routes.set(key, sessionId);
     return route;
   }
@@ -123,6 +125,20 @@ export class DeviceRegistry {
       return undefined;
     }
     return { device: binding.device, route: binding.route };
+  }
+
+  call(sessionId: string) {
+    const active = this.forSession(sessionId);
+    const binding = this.#sessions.get(sessionId);
+    if (!active || !binding) return undefined;
+    return { ...active, wake: binding.wake, driving: binding.driving,
+      limited: binding.wake || binding.device.owner !== 'josh' };
+  }
+
+  callForRoute(route: string) {
+    if (!secret.test(route)) return undefined;
+    const id = this.#routes.get(digest(route));
+    return id === undefined ? undefined : this.call(id);
   }
 
   forRoute(route: string): Device | undefined {

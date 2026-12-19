@@ -112,7 +112,7 @@ export class WakeArbiter {
   /** Check and burn synchronously, before starting any asynchronous token work. */
   consume(device: string, id: string): boolean {
     const grant = this.grants.get(id);
-    if (!grant || grant.device !== device) return false;
+    if (grant?.device !== device) return false;
     this.grants.delete(id);
     return performance.now() < grant.expires;
   }

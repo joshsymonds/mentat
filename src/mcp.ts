@@ -17,7 +17,7 @@ const ISO_639_1_CODES = new Set(
 const SEND_CONFIRMATION_ERROR =
   'Message was not sent. Call again with send=true after confirming the recipient and message with the user.';
 const LOCATION_UNAVAILABLE =
-  'I could not get a fresh phone location, so ask roughly where Josh is and call find_places again with locality.';
+  'I could not get a fresh phone location, so ask roughly where the caller is and call find_places again with locality.';
 const PLACES_UNCONFIGURED = 'place search is not configured on the server.';
 const NO_PLACES = 'NO_RESULTS: no places matched.';
 
@@ -88,6 +88,7 @@ export interface McpDependencies {
   bridge: PhoneBridge;
   places: PlacesDeps;
   memory?: MemoryStore;
+  everydayOnly?: boolean;
 }
 
 export async function handleMcp(
@@ -223,7 +224,7 @@ export async function handleMcp(
     'find_places',
     {
       description:
-        'Search for a named place near the phone. If the phone cannot provide a fresh location, ask roughly where Josh is and call again with locality.',
+        'Search for a named place near the phone. If the phone cannot provide a fresh location, ask roughly where the caller is and call again with locality.',
       inputSchema: { query: z.string().min(1), locality: z.string().min(1).optional() },
     },
     async ({ query, locality }) => {
@@ -381,7 +382,7 @@ export async function handleMcp(
       'memory_read',
       {
         description:
-          "Read Josh's everyday memory. Call with no id first to get the index when it is not already in your instructions; claude.ai has no daemon-injected index.",
+          "Read shared everyday memory. Call with no id first to get the index when it is not already in your instructions; claude.ai has no daemon-injected index.",
         inputSchema: { id: z.string().optional() },
       },
       async ({ id }) => {
@@ -397,6 +398,9 @@ export async function handleMcp(
         }
       },
     );
+  }
+  if (deps.memory !== undefined && !deps.everydayOnly) {
+    const memory = deps.memory;
     server.registerTool(
       'memory_save',
       {

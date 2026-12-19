@@ -1,0 +1,6 @@
+hey_google.tflite comes from TaterTotterson/Tater-Wake-Words (microWakeWordsV6) at revision
+9fdc1bf1fb42acb29f133e626a799932f0bafb03. See hey-google.txt.
+
+libmicrowakeword.so is distributed unmodified from Home Assistant Companion
+for Android, minimal release 2026.11.1. See home-assistant-android.txt.
+https://github.com/home-assistant/android/tree/2026.11.1/microwakeword

@@ -2,6 +2,7 @@ package gg.savecraft.mentat.session
 
 import android.Manifest
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.Service
@@ -45,6 +46,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -58,6 +60,27 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 class VoiceSessionServiceTest {
     private val scope = CoroutineScope(Dispatchers.Unconfined)
+
+    class ManualService : VoiceSessionService() {
+        fun endpoint() = tokenEndpoint()
+    }
+
+    @Test
+    fun registeredManualCallChecksTheLockAtFetchTime() {
+        val service = Robolectric.buildService(ManualService::class.java).get()
+        val settings = AppSettings(service)
+        val endpoint = service.endpoint()
+        settings.saveDeviceToken("1".repeat(64))
+        val keyguard = Shadows.shadowOf(service.getSystemService(KeyguardManager::class.java))
+        try {
+            keyguard.setIsDeviceLocked(true)
+            val error = assertThrows(TokenFetchException::class.java) { endpoint.fetch() }
+            assertTrue(error.message.orEmpty().contains("Unlock"))
+        } finally {
+            settings.saveDeviceToken("")
+            keyguard.setIsDeviceLocked(false)
+        }
+    }
 
     @Test
     fun happyPathFetchesTokenConnectsAndPublishesMicrophone() = runBlocking {
@@ -773,7 +796,7 @@ class WakeListenerTest {
         val io = StandardTestDispatcher(testScheduler)
         val call = launch { runWakeConversation(backgroundScope, grant, room, io) { null } }
         runCurrent()
-        assertEquals(listOf("chime", "buffer-start", "connect", "mic", "buffer-end"), room.callOrder)
+        assertEquals(listOf("chime", "chime-complete", "buffer-start", "connect", "mic", "buffer-end"), room.callOrder)
         assertFalse(room.closed)
         room.events.emit(LiveKitEvent.Disconnected("done", graceful = true))
         call.join()

@@ -138,7 +138,11 @@ rollback, competing writes, SDK permissions and the MCP transport.
 
 ## Operational notes
 
-- The conversation API has no authentication; mentatd refuses a non-loopback
+- See [enrolled Android phones](android/README.md) for opt-in device identity,
+  Hey Google arbitration and restricted phone access. In that mode expose
+  only the dedicated phone listener through the tailnet.
+
+- The general chat API trusts its local callers and mentatd refuses a non-loopback
   bind unless `MENTAT_ALLOW_NON_LOOPBACK` is set. Expose it over a tailnet
   (`tailscale serve`), never the open internet.
 - Permission policy is the in-process `canUseTool` callback (`src/policy.ts`);

@@ -1,5 +1,6 @@
 package gg.savecraft.mentat.session
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,6 +20,8 @@ import gg.savecraft.mentat.core.SessionEvent
 import gg.savecraft.mentat.core.SessionState
 import gg.savecraft.mentat.core.SessionStateMachine
 import gg.savecraft.mentat.core.TokenEndpoint
+import gg.savecraft.mentat.core.TokenFetchException
+import gg.savecraft.mentat.core.TokenGrant
 import gg.savecraft.mentat.core.Transcript
 import gg.savecraft.mentat.core.TranscriptSegment
 import java.time.ZoneId
@@ -130,7 +133,15 @@ open class VoiceSessionService : Service() {
 
     protected open fun tokenEndpoint(): TokenEndpoint {
         val settings = AppSettings(this)
-        return HttpTokenEndpoint(settings.tokenEndpointUrl, deviceToken = settings.deviceToken)
+        return object : TokenEndpoint {
+            override fun fetch(context: CallContext?): TokenGrant {
+                val endpoint = settings.endpoint ?: throw TokenFetchException("Re-enroll this phone")
+                if (endpoint.deviceToken != null && getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+                    throw TokenFetchException("Unlock this phone to start a personal call")
+                }
+                return HttpTokenEndpoint(endpoint.baseUrl, deviceToken = endpoint.deviceToken).fetch(context)
+            }
+        }
     }
 
     protected open fun liveKitSession(): LiveKitSession = AndroidLiveKitSession(this)

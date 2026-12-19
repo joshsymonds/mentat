@@ -1,0 +1,77 @@
+# Enrolled phones and Hey Google
+
+An installation identifies the owner of the phone. Anyone near a listening
+phone can trigger it. Mentat does no speaker recognition.
+
+## First use
+
+1. Bring up the matching daemon, worker and satellite integration first.
+   Check the HTTPS base in the app's Settings. Use only the phone ingress.
+2. In **Settings → This phone and Hey Google**, save the key for this
+   installation. The key is bound to the endpoint and stored in app-private
+   storage excluded from backup. A changed endpoint clears enrollment.
+   The key is checked by the server on requests. Saving it is a local action.
+3. Turn off Google's own Hey Google listener on both phones. It cannot join
+   Mentat's election. Choose **Start listening**, allow the microphone and
+   notifications, and leave the notification visible. Restart listening here
+   after a reboot or if Android stops the service.
+4. Say “Hey Google” and wait for the chime before speaking your request.
+   Use **End session** to return to wake detection or **Stop listening** to
+   end both. Manual Assist takes the microphone first.
+
+Wake detection runs locally with a foreground microphone service and a CPU
+wake lock. Expect extra battery use. The detector pauses for calls, music
+and competing recording. The app sends a fresh detection ID, quality score
+and activity and headset flags. Wake audio stays on the phone. Only a winner
+starts an ordinary Mentat voice session. Speech recognition, conversation
+and synthesis then use the configured upstream services.
+
+## Election and privacy
+
+One daemon groups claims for 200 ms, then suppresses new claims across the
+household for two seconds. Headsets take precedence, followed by interactive
+unlocked phones, verified room satellites, then idle phones. Idle phones
+wait an additional 350 ms before submitting to allow for satellite verification.
+Audio quality and a stable device ID break ties. This can suppress simultaneous
+requests in different rooms. Delays beyond the cooldown can produce separate
+wakes. Selection cannot reliably tell which person spoke.
+
+A winning phone has five seconds to exchange its one-use grant. A lost
+claim, network error or unrecognized response leaves the phone silent.
+A verified satellite can proceed only with its own win in enrolled mode.
+A disabled satellite integration or an unrelated assistant cannot participate.
+
+Justin's calls and all hands-free calls use a restricted prompt, everyday
+memory and the originating phone. They omit Josh's private voice context,
+account integrations, memory writes, transcript write-up and resume. For
+personal access Josh must manually open a call while unlocked. Every enrolled
+phone checks the current lock state again for phone actions. Unlock and
+request the action again if it was refused. A device key authenticates the
+installation, so keep it private and revoke a lost phone's key on the server.
+
+## Server contract
+
+Set MENTAT_DEVICES_FILE and MENTAT_WORKER_KEY_FILE on mentatd and pass
+the same worker key file to mentat-voice. Use a distinct random 32-byte key
+encoded as 64 lowercase hex characters for each installation, the worker,
+and Home Assistant. The registry is a JSON array. Each entry has a unique
+lowercase id, kind (phone or satellite), owner (josh or justin for phones,
+household for the HA group), and token. Set MENTAT_WAKE_KEY_FILE on the
+patched HA service to a file containing the satellite token. Restart all
+affected services after changing credentials.
+
+Publish only the enrolled loopback listener on port 8487 behind tailnet
+HTTPS. It supports wake claims, token issuance, command streams and results.
+Keep the general API on 8484 private. It trusts local chat and MCP callers.
+The worker resolves each room on that loopback API and authenticates voice
+turns. Use the daemon's HTTP mentat MCP server for call-specific routing.
+Calls have separate routes that expire at close or after one hour.
+Other sessions have no default phone in enrolled mode.
+
+The Android build uses the pinned minimal Home Assistant Companion release
+for the native engine. For offline builds, populate the Gradle cache once
+or set MENTAT_WAKE_APK to the matching archive. Both the archive and the
+arm64-v8a and x86_64 libraries have pinned SHA-256 digests. The model and
+license files ship in the assets directory. The instrumentation test
+HeyGoogleDetectorSmokeTest exercises native initialization and reset on
+synthetic silence, without opening the microphone.

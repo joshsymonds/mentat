@@ -1,6 +1,5 @@
 // The HTTP surface: one POST per turn, the response streaming the turn's
-// events as NDJSON lines. Authentication is deliberately absent: the daemon
-// binds localhost and trusts the deploy's tailnet ingress.
+// events as NDJSON lines. Registered phone channels also authenticate the installation and voice worker.
 
 import { once } from 'node:events';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
@@ -16,6 +15,8 @@ import {
 import type { ClaudeCode } from './claudecode.ts';
 import { houseDispatch, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
+import { ROUTE_HEADER, type PhoneHub } from './phone-hub.ts';
+import type { Device } from './devices.ts';
 import { MESSAGE_BYTES } from './prompt-budget.ts';
 import { handleMcp, type McpDependencies } from './mcp.ts';
 import { parseCallContext, type TokenIssuer } from './voicetoken.ts';
@@ -98,10 +99,40 @@ export function createHandler(
   logger: Logger,
   issuer?: TokenIssuer,
   mcp?: McpDependencies,
+  hub?: PhoneHub,
 ): RequestListener {
   return (req, res) => {
+    const device = hub?.devices.authenticate(req.headers.authorization);
+    if (req.method === 'POST' && req.url === '/v1/wake/claim') {
+      if (!hub || !device) { fail(res, 403, 'registered device required'); return; }
+      const controller = new AbortController();
+      res.once('close', () => { controller.abort(); });
+      void readJsonBody(req, res, 1024).then(async body => {
+        if (body === undefined || res.destroyed) return;
+        const result = await hub.arbiter.claim(device.id, device.kind, body, controller.signal);
+        if (!controller.signal.aborted) sendJson(res, result);
+      }).catch((error: unknown) => {
+        if (!res.destroyed) fail(res, error instanceof RangeError ? 503 : 400, 'wake unavailable');
+      });
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/voice/identity') {
+      if (!hub?.worker(req)) { fail(res, 403, 'worker required'); return; }
+      void readJsonBody(req, res, 256).then(body => {
+        if (body === undefined) return;
+        const id: unknown = typeof body === 'object' && body ? Reflect.get(body, 'session_id') : undefined;
+        const call = typeof id === 'string' ? hub.devices.call(id) : undefined;
+        if (!call) { fail(res, 403, 'unknown call'); return; }
+        sendJson(res, { owner: call.device.owner, wake: call.wake });
+      }).catch(() => { res.destroy(); });
+      return;
+    }
+    if ((hub || req.headers.authorization !== undefined) && (req.url === '/v1/voice/token' || req.url === '/v1/phone/commands' ||
+        req.url === '/v1/phone/results') && device?.kind !== 'phone') {
+      fail(res, 403, 'registered phone required'); return;
+    }
     if (req.method === 'POST' && req.url === '/v1/voice/token' && issuer !== undefined) {
-      handleVoiceToken(backend, tracker, issuer, logger, req, res).catch((error: unknown) => {
+      handleVoiceToken(backend, tracker, issuer, logger, req, res, hub, device).catch((error: unknown) => {
         logger.error('voice token handler failed', { error: String(error) });
         if (!res.destroyed) {
           res.destroy();
@@ -113,7 +144,7 @@ export function createHandler(
       // The last-resort catch: a rejection escaping the handler must never
       // become an unhandledRejection — on Node that exits the process,
       // killing every live session over one bad request.
-      handleConversation(backend, tracker, logger, req, res).catch((error: unknown) => {
+      handleConversation(backend, tracker, logger, req, res, hub).catch((error: unknown) => {
         logger.error('conversation handler failed', { error: String(error) });
         if (!res.destroyed) {
           res.destroy();
@@ -145,7 +176,7 @@ export function createHandler(
         fail(res, 403, 'phone header required');
         return;
       }
-      mcp.bridge.attach(res);
+      (hub && device ? hub.devices.bridge(device.id) : mcp.bridge).attach(res);
       return;
     }
     if (req.url === '/v1/phone/results') {
@@ -161,7 +192,7 @@ export function createHandler(
           fail(res, 400, 'id, status, and detail are required');
           return;
         }
-        mcp.bridge.complete(body);
+        (hub && device ? hub.devices.bridge(device.id) : mcp.bridge).complete(body);
         res.writeHead(204);
         res.end();
       }).catch((error: unknown) => {
@@ -188,7 +219,12 @@ export function createHandler(
       }
       readJsonBody(req, res).then((body) => {
         if (body !== undefined) {
-          return handleMcp(mcp, req, res, body);
+          const route = req.headers[ROUTE_HEADER];
+          if (route === undefined) return handleMcp(mcp, req, res, body);
+          const call = typeof route === 'string' ? hub?.devices.callForRoute(route) : undefined;
+          if (!hub || !call) { fail(res, 403, 'invalid phone route'); return; }
+          return handleMcp({ ...mcp, bridge: hub.devices.bridge(call.device.id),
+            everydayOnly: call.limited }, req, res, body);
         }
         return undefined;
       }).catch((error: unknown) => {
@@ -217,10 +253,21 @@ async function handleConversation(
   logger: Logger,
   req: IncomingMessage,
   res: ServerResponse,
+  hub?: PhoneHub,
 ): Promise<void> {
   const parsed = await readTurnRequest(req, res);
   if (parsed === undefined) {
     return; // response already written (or the client is gone)
+  }
+
+  if (hub && (parsed.sessionId.startsWith('voice-android-') || parsed.meta?.surface === 'voice')) {
+    const call = hub.devices.call(parsed.sessionId);
+    if (!hub.worker(req) || !call || parsed.meta?.surface !== 'voice') {
+      fail(res, 403, 'unregistered voice turn'); return;
+    }
+    parsed.meta.user = call.device.owner;
+    // The phone never chooses the model, route, permissions or owner.
+    delete parsed.model;
   }
 
   const tailscaleUser = req.headers['tailscale-user-login'];
@@ -399,6 +446,8 @@ async function handleVoiceToken(
   logger: Logger,
   req: IncomingMessage,
   res: ServerResponse,
+  hub?: PhoneHub,
+  device?: Device,
 ): Promise<void> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -423,11 +472,19 @@ async function handleVoiceToken(
     logger.warn('voice token body is not JSON; issuing without call context');
   }
   try {
+    const wake = req.headers['x-mentat-wake'];
+    if (wake !== undefined && (typeof wake !== 'string' || !hub || !device || !hub.arbiter.consume(device.id, wake))) {
+      fail(res, 403, 'wake grant unavailable'); return;
+    }
     const context = parseCallContext(body);
     const issued = issuer.issue(context);
     const sessionId = `voice-${issued.room}`;
     if (isReservedHouseSession(sessionId)) {
       throw new Error('reserved household room');
+    }
+    if (hub && device) {
+      hub.devices.bind(sessionId, device, wake !== undefined, context?.driving === true);
+      tracker.trackSession(sessionId);
     }
     const prestart = (backend as Backend & Partial<VoiceSessionPrestarter>).prestartVoiceSession;
     if (prestart !== undefined) {
@@ -451,9 +508,15 @@ async function handleVoiceToken(
   }
 }
 
+function sendJson(res: ServerResponse, value: object): void {
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(value));
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   res: ServerResponse,
+  maxBytes = MAX_REQUEST_BYTES,
 ): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -461,7 +524,7 @@ async function readJsonBody(
     for await (const chunk of req) {
       const buffer = chunk as Buffer;
       size += buffer.length;
-      if (size > MAX_REQUEST_BYTES) {
+      if (size > maxBytes) {
         fail(res, 413, 'request body too large');
         return undefined;
       }
