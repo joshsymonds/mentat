@@ -21,7 +21,7 @@ import { houseDispatch, housePrestart, houseTurn, type HouseAdmission, isReserve
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
-import { recallQuestion } from './turn-context.ts';
+import { recallQuestion, roomObservation } from './turn-context.ts';
 import { Translator } from './translate.ts';
 import {
   answeredTurns,
@@ -1085,8 +1085,8 @@ export class ClaudeCode implements Backend {
     }
     session.toolUses.reset();
     const room = roomLine(turn.meta);
-    const prefix = room ?? (recall || undefined);
-    session.queue.push(userMessage(prefix === undefined ? turn.text : `${prefix}\n${turn.text}`));
+    const prefix = room === undefined ? recall : [room, roomObservation(turn)].filter(Boolean).join('\n');
+    session.queue.push(userMessage(prefix ? `${prefix}\n${turn.text}` : turn.text));
     timing.markReady();
     return { session, release };
   }

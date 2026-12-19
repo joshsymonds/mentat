@@ -239,7 +239,7 @@ it('phone token requests never select the house namespace', async () => {
   const post = await listen(backend);
   const response = await post('voice/token', { ...admission, session_id: admission.sessionId, context: admission });
   expect(await response.json()).toEqual(issuer.issue());
-  expect(prestart).toHaveBeenCalledWith(`voice-android-${id}`);
+  expect(prestart).toHaveBeenCalledWith(`voice-android-${id}`, false);
   const invalid = await listen(backend, { issue: () => ({ ...issuer.issue(), room: admission.room }) });
   expect((await invalid('voice/token', {})).status).toBe(500);
   expect(prestart).toHaveBeenCalledTimes(1);

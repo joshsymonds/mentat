@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import type { Turn } from './backend.ts';
 
 // The phone worker sends a persona, instructions and recent history before
@@ -13,4 +15,34 @@ export function recallQuestion(turn: Turn): string | undefined {
   // uncertain boundary, including embedded prompt markers from old turns.
   if (!question || question.length > 500 || /[\r\n]/.test(question)) return undefined;
   return question;
+}
+
+const roomSchema = z.strictObject({
+  lights_on: z.int().min(0).max(64).optional(),
+  lights_known: z.int().min(1).max(64).optional(),
+  media_playing: z.boolean().optional(),
+});
+
+// The adapter verifies device membership and exposure. Validate again here
+// and render only fixed phrases and counts. This never authorizes a tool.
+export function roomObservation({ sessionId, meta }: Turn): string | undefined {
+  if (!sessionId.startsWith('ha-') || meta?.surface !== 'home-assistant' ||
+      !meta.area?.trim() || !meta.device_id?.trim() ||
+      !/^assist_satellite\.[a-z0-9_]+$/.test(meta.satellite_id ?? '') ||
+      !meta.room_state || meta.room_state.length > 128) return undefined;
+  try {
+    const parsed = roomSchema.safeParse(JSON.parse(meta.room_state));
+    if (!parsed.success) return undefined;
+    const { lights_on: on, lights_known: known, media_playing: playing } = parsed.data;
+    const facts: string[] = [];
+    if (on !== undefined || known !== undefined) {
+      if (on === undefined || known === undefined || on > known) return undefined;
+      facts.push(`Lights on among recent reports: ${String(on)} of ${String(known)}.`);
+    }
+    if (playing !== undefined) facts.push(playing ? 'Playback reported.' : 'No playback reported.');
+    if (facts.length === 0) return undefined;
+    return `[Room snapshot for this turn only. ${facts.join(' ')} Verify before acting.]`;
+  } catch {
+    return undefined;
+  }
 }

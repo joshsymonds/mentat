@@ -494,7 +494,7 @@ function recallWords(text: string): string[] {
 }
 
 function meaningful(word: string): boolean {
-  return !COMMON_WORDS.has(word) && /\p{L}/u.test(word) && [...word].length >= 2;
+  return !COMMON_WORDS.has(word) && /\p{L}/u.test(word) && /.{2}/u.test(word);
 }
 
 function recallQuery(query: string): string[] {
@@ -537,7 +537,7 @@ function resolveRecallQuery(query: readonly string[], everyday: readonly StoredR
 } {
   const phrase = ` ${query.join(' ')} `;
   const terms = new Set(query.filter(meaningful));
-  const topics = new Set([...terms].filter((word) => [...word].length >= 3));
+  const topics = new Set([...terms].filter((word) => /.{3}/u.test(word)));
   // Filenames can outlive a rename. Only current names and aliases designate
   // identities. Never treat a partial identity as independent topic evidence.
   const owners = new Map<string, string>();
