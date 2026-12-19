@@ -384,7 +384,7 @@ async function handlePrepare(
 // The call context in the body only colours the greeting, so a body that is
 // empty or does not parse still gets a token — never a failed call.
 interface VoiceSessionPrestarter {
-  prestartVoiceSession(sessionId: string): Promise<boolean>;
+  prestartVoiceSession(sessionId: string, driving: boolean): Promise<boolean>;
 }
 
 async function handleVoiceToken(
@@ -418,7 +418,8 @@ async function handleVoiceToken(
     logger.warn('voice token body is not JSON; issuing without call context');
   }
   try {
-    const issued = issuer.issue(parseCallContext(body));
+    const context = parseCallContext(body);
+    const issued = issuer.issue(context);
     const sessionId = `voice-${issued.room}`;
     if (isReservedHouseSession(sessionId)) {
       throw new Error('reserved household room');
@@ -426,7 +427,7 @@ async function handleVoiceToken(
     const prestart = (backend as Backend & Partial<VoiceSessionPrestarter>).prestartVoiceSession;
     if (prestart !== undefined) {
       try {
-        if (await prestart.call(backend, sessionId)) {
+        if (await prestart.call(backend, sessionId, context?.driving === true)) {
           tracker.trackSession(sessionId);
         }
       } catch (error) {

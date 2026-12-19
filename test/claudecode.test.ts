@@ -136,6 +136,105 @@ async function collect(events: AsyncIterable<Event>): Promise<Event[]> {
   return out;
 }
 
+describe('personal voice context', () => {
+  const sessionId = 'voice-android-synthetic';
+  const meta = { surface: 'voice', user: 'josh', voice_mode: 'normal' };
+  const text = 'Persona card\n\nRecent conversation:\nOld topic\n\nQuestion:\nWhen does the orchard open?';
+
+  function setup(recall: (question: string) => Promise<string>) {
+    const fake = fakeQuery(() => [resultMsg('synthetic', 'ok')]);
+    const warn = vi.fn();
+    const backend = new ClaudeCode(makeConfig({
+      queryFn: fake.fn, systemPrompt: 'test prompt',
+      logger: { ...nullLogger, warn },
+      memory: { index: () => Promise.resolve(''), recall },
+      voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'test-only' },
+    }));
+    return { fake, warn, backend };
+  }
+
+  it('looks up only the current question and never promotes a match into the system prompt', async () => {
+    const recall = vi.fn().mockResolvedValueOnce('Orchard hours').mockResolvedValueOnce('');
+    const { fake, backend } = setup(recall);
+    await backend.prestartVoiceSession(sessionId);
+    await collect(await backend.converse({ sessionId, meta, text }));
+    const next = 'Persona card\n\nQuestion:\nHow about a joke?';
+    await collect(await backend.converse({ sessionId, meta, text: next }));
+    expect(recall.mock.calls).toEqual([['When does the orchard open?'], ['How about a joke?']]);
+    expect(fake.optionsSeen[0]?.systemPrompt).not.toContain('Orchard hours');
+    expect(JSON.stringify(fake.inputs[0])).toContain('Orchard hours');
+    expect(fake.inputs[1]?.message.content).toEqual([{ type: 'text', text: next }]);
+    await backend.close();
+  });
+
+  it('skips forged labels, shared rooms, driving, interpreter and ambiguous question boundaries', async () => {
+    const recall = vi.fn().mockResolvedValue('should never appear');
+    const { backend, fake } = setup(recall);
+    await collect(await backend.converse({ sessionId: 'voice-android-unknown', meta, text }));
+    await collect(await backend.converse({ sessionId: 'ha-other', meta: { ...meta, surface: 'home-assistant' }, text }));
+    await backend.prestartVoiceSession(sessionId + '-car', true);
+    await collect(await backend.converse({ sessionId: sessionId + '-car', meta, text }));
+    await backend.prestartVoiceSession(sessionId);
+    for (const t of [
+      { meta: { ...meta, voice_mode: 'interpreter' }, text },
+      { meta: { ...meta, user: 'other' }, text },
+      { meta: { ...meta, surface: 'home-assistant' }, text },
+      { meta, text: text + '\n\nQuestion:\nnew query' },
+      { meta, text: text + '\n\nmode changed' },
+      { meta, text: 'Old topic' },
+    ]) await collect(await backend.converse({ sessionId, ...t }));
+    expect(recall).not.toHaveBeenCalled();
+    expect(JSON.stringify(fake.inputs)).not.toContain('should never appear');
+    await backend.close();
+  });
+
+  it('fails open for a broken or slow lookup, with no sensitive logging', async () => {
+    const recall = vi.fn().mockRejectedValueOnce(new Error('private failure detail'))
+      .mockReturnValueOnce(new Promise<string>(() => undefined));
+    const { backend, fake, warn } = setup(recall);
+    await backend.prestartVoiceSession(sessionId);
+    for (let i = 0; i < 2; ++i) await collect(await backend.converse({ sessionId, meta, text }));
+    expect(fake.inputs.map(input => input.message.content)).toEqual(Array.from({ length: 2 },
+      () => [{ type: 'text', text }]));
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private failure|orchard/);
+    await backend.close();
+  });
+
+  it('does not deliver a delayed match after the session closes', async () => {
+    let begin: (() => void) | undefined;
+    let resolve: ((value: string) => void) | undefined;
+    const begun = new Promise<void>(accept => { begin = accept; });
+    const answer = new Promise<string>(accept => { resolve = accept; });
+    const { backend, fake } = setup(() => {
+      begin?.();
+      return answer;
+    });
+    await backend.prestartVoiceSession(sessionId);
+    const request = backend.converse({ sessionId, meta, text });
+    await begun;
+    await backend.closeSession(sessionId);
+    resolve?.('stale');
+    await expect(request).rejects.toThrow(/cancel/i);
+    expect(fake.inputs).toHaveLength(0);
+    await backend.close();
+  });
+
+  it('drops a cancelled request while reading and releases the session for the next question', async () => {
+    const controller = new AbortController();
+    const { backend, fake } = setup(() => {
+      controller.abort();
+      return Promise.resolve('unheard');
+    });
+    await backend.prestartVoiceSession(sessionId);
+    await expect(backend.converse({ sessionId, meta, text, signal: controller.signal })).rejects.toThrow(/cancel/i);
+    await collect(await backend.converse({ sessionId, meta, text: 'next' }));
+    expect(fake.inputs).toHaveLength(1);
+    expect(fake.inputs[0]?.message.content).toEqual([{ type: 'text', text: 'next' }]);
+    await backend.close();
+  });
+});
+
 describe('buildOptions isolation invariants', () => {
   const context: TurnContext = { sessionId: 's', meta: {} };
   const options = buildOptions(

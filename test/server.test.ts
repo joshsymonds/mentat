@@ -385,7 +385,9 @@ describe('POST /v1/voice/token', () => {
 
   it('passes the call context in the body to the issuer', async () => {
     const issue = vi.fn<TokenIssuer['issue']>(() => grant);
-    const base = await serve(new FakeBackend(() => []), new SessionTracker(), { issue });
+    const backend = new FakeBackend(() => []);
+    const prestart = vi.spyOn(backend, 'prestartVoiceSession');
+    const base = await serve(backend, new SessionTracker(), { issue });
 
     const res = await fetch(`${base}/v1/voice/token`, {
       method: 'POST',
@@ -393,6 +395,7 @@ describe('POST /v1/voice/token', () => {
     });
 
     expect(res.status).toBe(200);
+    expect(prestart).toHaveBeenCalledWith('voice-' + grant.room, true);
     expect(issue).toHaveBeenCalledWith({ timeZone: 'America/Chicago', driving: true });
   });
 

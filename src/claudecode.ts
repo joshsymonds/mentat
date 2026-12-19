@@ -20,6 +20,7 @@ import { houseDispatch, housePrestart, houseTurn, type HouseAdmission, isReserve
 import type { Logger } from './log.ts';
 import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
+import { recallQuestion } from './turn-context.ts';
 import { Translator } from './translate.ts';
 import {
   answeredTurns,
@@ -104,7 +105,7 @@ export interface ClaudeCodeConfig {
   /** Replaces the CLI's system prompt when set. */
   systemPrompt?: string;
   /** Everyday memory source for the spawn-time index and idle write-up. */
-  memory?: { index(): Promise<string>; tombstones?(): Promise<string> };
+  memory?: { index(): Promise<string>; tombstones?(): Promise<string>; recall?(question: string): Promise<string> };
   /** Configured memory directory, retained for startup composition. */
   memoryDir?: string;
   /** Explicit MCP server map; nothing else is reachable (strictMcpConfig). */
@@ -664,6 +665,8 @@ function makeRecorder(
 }
 
 interface Session {
+  // Set by token issuance, never from conversation metadata alone.
+  personalVoice?: boolean;
   /** Only a consistency check. Permission context always comes from the current turn. */
   houseIdentity?: string;
   queue: AsyncQueue<SDKUserMessage>;
@@ -871,7 +874,7 @@ export class ClaudeCode implements Backend {
   }
 
   /** Starts the voice child at token time without queuing a synthetic turn. */
-  async prestartVoiceSession(sessionId: string): Promise<boolean> {
+  async prestartVoiceSession(sessionId: string, driving = false): Promise<boolean> {
     if (isReservedHouseSession(sessionId)) {
       throw new Error('claudecode: reserved household session');
     }
@@ -898,6 +901,7 @@ export class ClaudeCode implements Backend {
         }
         continue;
       }
+      session.personalVoice = !driving && session.completedTurns === 0;
       release();
       return true;
     }
@@ -980,6 +984,22 @@ export class ClaudeCode implements Backend {
       }
       session.houseIdentity = identity;
     }
+    let recall = '';
+    if (session.personalVoice && this.config.memory?.recall !== undefined) {
+      const question = recallQuestion(turn);
+      if (question !== undefined) {
+        try {
+          recall = await withTimeout(this.config.memory.recall(question), 75, 'everyday recall');
+        } catch {
+          // Optional context must not fail a voice turn or log the question.
+          this.logger.warn('claudecode: everyday recall unavailable', {});
+        }
+        if (turn.signal?.aborted || this.sessions.get(turn.sessionId) !== session) {
+          release();
+          throw new Error('Turn cancelled during recall');
+        }
+      }
+    }
     session.context.signal = turn.signal;
     session.context.current = { sessionId: turn.sessionId, meta: turn.meta ?? {} };
     if (turn.meta?.surface !== undefined) {
@@ -989,7 +1009,8 @@ export class ClaudeCode implements Backend {
     }
     session.toolUses.reset();
     const room = roomLine(turn.meta);
-    session.queue.push(userMessage(room === undefined ? turn.text : `${room}\n${turn.text}`));
+    const prefix = room ?? (recall || undefined);
+    session.queue.push(userMessage(prefix === undefined ? turn.text : `${prefix}\n${turn.text}`));
     timing.markReady();
     return { session, release };
   }
