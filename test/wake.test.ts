@@ -33,11 +33,42 @@ describe('WakeArbiter', () => {
     vi.useRealTimers();
   });
 
-  it('collects for a fixed 200 ms and picks a headset over an active phone', async () => {
+  it.each([false, true])('chooses the best signal even if the satellite arrives late, wins=%s', async wins => {
+    const headset = arbiter.claim('a', 'phone', { ...phone(1, 1, true, true), quality: 51 });
+    const idle = arbiter.claim('b', 'phone', { ...phone(2, 0.2), quality: 89 });
+    vi.advanceTimersByTime(475);
+    const ha = arbiter.claim('ha', 'satellite', { ...satellite(3, 'kitchen', 1), quality: wins ? 90 : 88 });
+    const den = arbiter.claim('ha', 'satellite', { ...satellite(4, 'den', 1), quality: 32 });
+    vi.advanceTimersByTime(125);
+    expect(await Promise.all([headset, idle, ha, den])).toEqual([
+      decision(1), decision(2, !wins), decision(3, wins), decision(4),
+    ]);
+    expect(arbiter.consume('b', id(2))).toBe(!wins);
+    expect(arbiter.consume('b', id(2))).toBe(false);
+  });
+
+  it('prefers measured audio to an unscored legacy client and breaks true ties by activity', async () => {
+    const claims = [
+      arbiter.claim('a', 'phone', phone(1, 1, true, true)),
+      arbiter.claim('ha', 'satellite', { ...satellite(2), quality: 70 }),
+      arbiter.claim('b', 'phone', { ...phone(3, 0.6, true), quality: 70 }),
+    ];
+    vi.advanceTimersByTime(600);
+    expect(await Promise.all(claims)).toEqual([decision(1), decision(2), decision(3, true)]);
+  });
+
+  it('rejects invalid measurements on both surfaces', async () => {
+    for (const quality of [-1, 101, NaN, Infinity, 0.5, '90', true, undefined, null]) {
+      await expect(arbiter.claim('a', 'phone', { ...phone(1), quality })).rejects.toThrow();
+      await expect(arbiter.claim('ha', 'satellite', { ...satellite(2), quality })).rejects.toThrow();
+    }
+  });
+
+  it('collects for a fixed 600 ms and picks a headset over an active phone', async () => {
     const first = arbiter.claim('alpha', 'phone', phone(1, 1, true));
     const settled = vi.fn();
     void first.then(settled);
-    await vi.advanceTimersByTimeAsync(199);
+    await vi.advanceTimersByTimeAsync(599);
     expect(settled).not.toHaveBeenCalled();
     const last = arbiter.claim('beta', 'phone', phone(2, 0, false, true));
     expect(vi.getTimerCount()).toBe(1);
@@ -52,7 +83,7 @@ describe('WakeArbiter', () => {
   it('ranks an active phone over HA even when HA reports both flags', async () => {
     const ha = arbiter.claim('ha', 'satellite', { ...satellite(1, 'a', 1), active: true, headset: true });
     const active = arbiter.claim('z', 'phone', phone(2, 0, true));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     expect(await Promise.all([ha, active])).toEqual([decision(1), decision(2, true)]);
   });
 
@@ -63,7 +94,7 @@ describe('WakeArbiter', () => {
       arbiter.claim('ha', 'satellite', satellite(3, 'b', 0.1)),
       arbiter.claim('ha', 'satellite', satellite(4, 'a', 0)),
     ];
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     expect(await Promise.all(claims)).toEqual([decision(1), decision(2), decision(3, true), decision(4)]);
     expect(arbiter.consume('ha', id(3))).toBe(false);
     expect(arbiter.consume('assist_satellite.b', id(3))).toBe(false);
@@ -78,7 +109,7 @@ describe('WakeArbiter', () => {
     ];
     if (reversed) entries.reverse();
     const claims = entries.map(({ device, body }) => arbiter.claim(device, 'phone', body));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     const results = await Promise.all(claims);
     expect(results.filter(result => result.won)).toEqual([decision(3, true)]);
   });
@@ -94,7 +125,7 @@ describe('WakeArbiter', () => {
       arbiter.claim('a', 'phone', phone(3, 1, true)),
     ];
     Object.assign(body, phone(4, 1, true, true));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     expect(await Promise.all([first, other, ...duplicates])).toEqual([
       decision(1), decision(2, true), decision(2), decision(2), decision(2), decision(3),
     ]);
@@ -110,7 +141,7 @@ describe('WakeArbiter', () => {
 
   it('suppresses late arrivals for 2 s from decision, without extending cooldown', async () => {
     const first = arbiter.claim('a', 'phone', phone(1));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await expect(first).resolves.toEqual(decision(1, true));
     vi.advanceTimersByTime(1_999);
     await expect(arbiter.claim('a', 'phone', phone(1))).resolves.toEqual(decision(1));
@@ -119,7 +150,7 @@ describe('WakeArbiter', () => {
     vi.advanceTimersByTime(1);
     await expect(arbiter.claim('b', 'phone', phone(2))).resolves.toEqual(decision(2));
     const next = arbiter.claim('a', 'phone', phone(3));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await expect(next).resolves.toEqual(decision(3, true));
     expect(arbiter.consume('a', id(1))).toBe(true);
     expect(arbiter.consume('a', id(3))).toBe(true);
@@ -127,7 +158,7 @@ describe('WakeArbiter', () => {
 
   it('excludes a late request even when the collection timer is overdue', async () => {
     const first = arbiter.claim('a', 'phone', phone(1));
-    vi.spyOn(performance, 'now').mockReturnValue(250);
+    vi.spyOn(performance, 'now').mockReturnValue(650);
     const late = arbiter.claim('b', 'phone', phone(2, 1, true));
     expect(vi.getTimerCount()).toBe(0);
     expect(await Promise.all([first, late])).toEqual([decision(1, true), decision(2)]);
@@ -135,11 +166,11 @@ describe('WakeArbiter', () => {
 
   it('keeps collecting if the timer fires just before the monotonic deadline', async () => {
     const first = arbiter.claim('a', 'phone', phone(1));
-    const clock = vi.spyOn(performance, 'now').mockReturnValue(199.75);
-    vi.advanceTimersByTime(200);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(599.75);
+    vi.advanceTimersByTime(600);
     expect(vi.getTimerCount()).toBe(1);
     const second = arbiter.claim('b', 'phone', phone(2, 1));
-    clock.mockReturnValue(200.75);
+    clock.mockReturnValue(600.75);
     vi.advanceTimersByTime(1);
     expect(await Promise.all([first, second])).toEqual([decision(1), decision(2, true)]);
     expect(vi.getTimerCount()).toBe(0);
@@ -147,7 +178,7 @@ describe('WakeArbiter', () => {
 
   it('checks the exact phone and burns the grant once across concurrent token requests', async () => {
     const result = arbiter.claim('a', 'phone', phone(1));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await result;
     expect(arbiter.consume('a', id(1).toUpperCase())).toBe(false);
     expect(arbiter.consume('b', id(1))).toBe(false);
@@ -160,7 +191,7 @@ describe('WakeArbiter', () => {
 
   it('expires a phone grant at exactly 5 s after the decision despite wall clock changes', async () => {
     const result = arbiter.claim('a', 'phone', phone(1));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await result;
     vi.setSystemTime(0);
     vi.advanceTimersByTime(5_000);
@@ -172,7 +203,7 @@ describe('WakeArbiter', () => {
     const a = new AbortController();
     const b = new AbortController();
     const favorite = arbiter.claim('a', 'phone', phone(1, 1, true), a.signal);
-    vi.advanceTimersByTime(150);
+    vi.advanceTimersByTime(550);
     const fallback = arbiter.claim('b', 'phone', phone(2), b.signal);
     a.abort();
     await expect(favorite).resolves.toEqual(decision(1));
@@ -193,7 +224,7 @@ describe('WakeArbiter', () => {
     });
     claims.push(arbiter.claim('a', 'phone', phone(1, 1, true), controller.signal));
     claims.push(arbiter.claim('b', 'phone', phone(2)));
-    vi.spyOn(performance, 'now').mockReturnValue(200);
+    vi.spyOn(performance, 'now').mockReturnValue(600);
     controller.abort();
     expect(await Promise.all(claims)).toEqual([decision(1), decision(2, true), decision(3)]);
     expect(vi.getTimerCount()).toBe(0);
@@ -202,7 +233,7 @@ describe('WakeArbiter', () => {
   it('clears an abandoned round without a cooldown and never replays cancelled IDs', async () => {
     const controller = new AbortController();
     const first = arbiter.claim('a', 'phone', phone(1), controller.signal);
-    vi.advanceTimersByTime(199);
+    vi.advanceTimersByTime(599);
     controller.abort();
     await expect(first).resolves.toEqual(decision(1));
     await expect(arbiter.claim('a', 'phone', phone(2), controller.signal)).resolves.toEqual(decision(2));
@@ -210,18 +241,18 @@ describe('WakeArbiter', () => {
     await expect(arbiter.claim('a', 'phone', phone(1))).resolves.toEqual(decision(1));
     await expect(arbiter.claim('a', 'phone', phone(2))).resolves.toEqual(decision(2));
     const retry = arbiter.claim('a', 'phone', phone(3));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await expect(retry).resolves.toEqual(decision(3, true));
   });
 
   it('closes idempotently, drains waiters, revokes grants and denies future claims', async () => {
     const first = arbiter.claim('a', 'phone', phone(1));
-    vi.advanceTimersByTime(2_200);
+    vi.advanceTimersByTime(2_600);
     await expect(first).resolves.toEqual(decision(1, true));
     const controller = new AbortController();
     const phoneClaim = arbiter.claim('a', 'phone', phone(2), controller.signal);
     const haClaim = arbiter.claim('ha', 'satellite', satellite(3));
-    vi.advanceTimersByTime(199);
+    vi.advanceTimersByTime(599);
     arbiter.close();
     arbiter.close();
     expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
@@ -242,7 +273,7 @@ describe('WakeArbiter', () => {
     controller.abort();
     const replacement = arbiter.claim('b', 'phone', phone(66, 1, true));
     expect(vi.getTimerCount()).toBe(1);
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     const results = await Promise.all([first, ...others, overflow, replacement]);
     expect(results.filter(result => result.won)).toEqual([decision(66, true)]);
     vi.advanceTimersByTime(2_000);
@@ -251,7 +282,7 @@ describe('WakeArbiter', () => {
 
   it('fails closed on ID exhaustion without evicting a replay guard or a live grant', async () => {
     const first = arbiter.claim('a', 'phone', phone(1));
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await first;
     for (let n = 2; n <= 131_072; n++) await arbiter.claim('a', 'phone', phone(n));
     vi.advanceTimersByTime(2_000);
@@ -283,7 +314,7 @@ describe('WakeArbiter', () => {
     await expect(arbiter.claim('a', 'other' as 'phone', base)).rejects.toThrow(TypeError);
     expect(vi.getTimerCount()).toBe(0);
     const valid = arbiter.claim('a', 'phone', base);
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(600);
     await expect(valid).resolves.toEqual(decision(1, true));
   });
 

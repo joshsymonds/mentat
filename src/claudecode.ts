@@ -26,6 +26,7 @@ import { householdDenial, type CallContext, type PolicyFn, type TurnContext } fr
 import { appendIfFits, MESSAGE_BYTES, RECALL_BYTES, SESSION_RECALL_BYTES, SYSTEM_BYTES } from './prompt-budget.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
 import { recallQuestion, roomObservation } from './turn-context.ts';
+import { localEvents, routeVoice } from './voice-routing.ts';
 import { Translator } from './translate.ts';
 import {
   answeredTurns,
@@ -970,7 +971,11 @@ export class ClaudeCode implements Backend {
       if (turn.sessionId === '') {
         throw new Error('claudecode: turn requires a sessionId');
       }
-      const { session, release } = await this.startTurn(turn, timing);
+      const { session, release, reply } = await this.startTurn(turn, timing);
+      if (reply !== undefined) {
+        release();
+        return this.loggedTurn(timing, localEvents(turn, reply));
+      }
       return this.loggedTurn(timing, this.streamTurn(turn, session, release, false, timing));
     } catch (error) {
       this.logger.info('turn timing', timing.summary(String(error)));
@@ -983,7 +988,7 @@ export class ClaudeCode implements Backend {
    * failed or was left early. A child-died respawn runs inside the same stream,
    * so the turn still yields one line.
    */
-  private async *loggedTurn(timing: TurnTiming, events: AsyncGenerator<Event>): AsyncGenerator<Event> {
+  private async *loggedTurn(timing: TurnTiming, events: AsyncGenerator<Event> | Iterable<Event>): AsyncGenerator<Event> {
     let failure: string | undefined;
     try {
       yield* events;
@@ -1080,7 +1085,7 @@ export class ClaudeCode implements Backend {
   private async startTurn(
     turn: Turn,
     timing: TurnTiming,
-  ): Promise<{ session: Session; release: () => void }> {
+  ): Promise<{ session: Session; release: () => void; reply?: string }> {
     turn.signal?.throwIfAborted();
     if (Buffer.byteLength(turn.text) > MESSAGE_BYTES) throw new Error('Turn exceeds byte limit');
     const session = await this.sessionFor(turn, timing);
@@ -1118,6 +1123,20 @@ export class ClaudeCode implements Backend {
       }
       session.houseIdentity = identity;
     }
+    let clock: string | undefined;
+    try {
+      const route = await routeVoice(turn, this.config.devices, this.config.mcpServers?.[HA_SERVER_NAME], this.httpFetch);
+      turn.signal?.throwIfAborted();
+      if (this.sessions.get(turn.sessionId) !== session) throw new Error('Voice session closed');
+      if (route.reply !== undefined) {
+        timing.markReady();
+        return { session, release, reply: route.reply };
+      }
+      clock = route.clock;
+    } catch (error) {
+      release();
+      throw error;
+    }
     let recall = '';
     const eligible = turn.meta?.surface !== 'voice' || session.personalVoice === true;
     if (eligible && session.recallBytes < SESSION_RECALL_BYTES && this.config.memory?.recall !== undefined) {
@@ -1146,7 +1165,7 @@ export class ClaudeCode implements Backend {
     const room = roomLine(turn.meta);
     let message = turn.text;
     const observation = room === undefined ? undefined : roomObservation(turn);
-    const prefix = [room, observation].filter(Boolean).join('\n');
+    const prefix = [room, observation, clock].filter(Boolean).join('\n');
     if (prefix && Buffer.byteLength(prefix) + 1 + Buffer.byteLength(message) <= MESSAGE_BYTES) {
       message = `${prefix}\n${message}`;
     }
@@ -1196,7 +1215,7 @@ export class ClaudeCode implements Backend {
           // An empty stream can mean the child died between turns, but it
           // may already have acted on the prompt. Only ordinary sessions
           // retry once with resume. Household dispatches must never replay.
-          if (messagesRead === 0 && !retried && !session.topic && !isReservedHouseSession(sessionId)) {
+          if (messagesRead === 0 && !retried && !turn.voiceInput && !session.topic && !isReservedHouseSession(sessionId)) {
             this.logger.warn('claudecode: child died between turns, respawning', {
               session_id: sessionId,
             });

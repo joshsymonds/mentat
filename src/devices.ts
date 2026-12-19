@@ -51,6 +51,9 @@ interface Binding {
   route: string;
   wake: boolean;
   driving: boolean;
+  conversationId: string;
+  timeZone: string | undefined;
+  turnIds: Set<string>;
   expiresAt: number;
   timer: NodeJS.Timeout;
 }
@@ -93,7 +96,7 @@ export class DeviceRegistry {
   }
 
   /** Only the immutable identity issued by this registry can authorize a binding. */
-  bind(sessionId: string, device: Device, wake = false, driving = false): string {
+  bind(sessionId: string, device: Device, wake = false, driving = false, timeZone?: string): string {
     if (typeof sessionId !== 'string' || !voiceSession.test(sessionId) ||
         this.#phones.get(device.id)?.device !== device) {
       throw new Error('invalid phone session');
@@ -112,7 +115,8 @@ export class DeviceRegistry {
     // synchronously in case the event loop has not run the timer yet.
     const timer = setTimeout(() => { this.release(sessionId); }, ROUTE_TTL_MS);
     timer.unref();
-    this.#sessions.set(sessionId, { device, route, wake, driving, expiresAt: now + ROUTE_TTL_MS, timer });
+    this.#sessions.set(sessionId, { device, route, wake, driving, timeZone,
+      conversationId: randomBytes(16).toString('hex'), turnIds: new Set(), expiresAt: now + ROUTE_TTL_MS, timer });
     this.#routes.set(key, sessionId);
     return route;
   }
@@ -127,11 +131,21 @@ export class DeviceRegistry {
     return { device: binding.device, route: binding.route };
   }
 
+  // Reserve before any asynchronous dispatch. Never evict an earlier
+  // reservation while the call is live, even on cancellation or timeout.
+  claimTurn(sessionId: string, id: string): boolean {
+    const binding = this.#sessions.get(sessionId);
+    if (!binding || !this.forSession(sessionId) || binding.turnIds.size >= 1024 || binding.turnIds.has(id)) return false;
+    binding.turnIds.add(id);
+    return true;
+  }
+
   call(sessionId: string) {
     const active = this.forSession(sessionId);
     const binding = this.#sessions.get(sessionId);
     if (!active || !binding) return undefined;
-    return { ...active, wake: binding.wake, driving: binding.driving,
+    return { ...active, conversationId: binding.conversationId, timeZone: binding.timeZone,
+      wake: binding.wake, driving: binding.driving,
       limited: binding.wake || binding.device.owner !== 'josh' };
   }
 

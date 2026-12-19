@@ -3,6 +3,7 @@
 
 import { once } from 'node:events';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
+import { z } from 'zod';
 
 import {
   AtCapacityError,
@@ -76,7 +77,13 @@ export class SessionTracker {
   }
 }
 
+const workerInput = z.strictObject({
+  id: z.string().regex(/^[0-9a-f]{32}$/),
+  question: z.string().max(500).refine(q => q.trim() !== '' && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(q)),
+});
+
 interface TurnRequest {
+  voiceInput?: z.infer<typeof workerInput>;
   sessionId: string;
   text: string;
   meta?: Record<string, string>;
@@ -260,10 +267,17 @@ async function handleConversation(
     return; // response already written (or the client is gone)
   }
 
+  if (parsed.voiceInput && (!hub || !parsed.sessionId.startsWith('voice-android-') ||
+      parsed.meta?.voice_mode !== 'normal' || parsed.meta.voice_language !== 'en')) {
+    fail(res, 403, 'ineligible voice input'); return;
+  }
   if (hub && (parsed.sessionId.startsWith('voice-android-') || parsed.meta?.surface === 'voice')) {
     const call = hub.devices.call(parsed.sessionId);
     if (!hub.worker(req) || !call || parsed.meta?.surface !== 'voice') {
       fail(res, 403, 'unregistered voice turn'); return;
+    }
+    if (parsed.voiceInput && !hub.devices.claimTurn(parsed.sessionId, parsed.voiceInput.id)) {
+      fail(res, 409, 'voice turn unavailable'); return;
     }
     parsed.meta.user = call.device.owner;
     // The phone never chooses the model, route, permissions or owner.
@@ -290,6 +304,7 @@ async function handleConversation(
       stream = await backend.converse({
         sessionId: parsed.sessionId,
         text: parsed.text,
+        ...(parsed.voiceInput && { voiceInput: parsed.voiceInput }),
         signal: abort.signal,
         ...(parsed.meta !== undefined && { meta: parsed.meta }),
         ...(parsed.effort !== undefined && { effort: parsed.effort }),
@@ -346,10 +361,16 @@ async function readTurnRequest(
   if (options === undefined) {
     return undefined;
   }
+  const input = workerInput.optional().safeParse(record.voice_input);
+  if (!input.success || (input.data && !text.endsWith('\n\nQuestion:\n' + input.data.question))) {
+    fail(res, 400, 'invalid voice input');
+    return undefined;
+  }
   const meta = parseMeta(record.meta);
   return {
     sessionId,
     text,
+    ...(input.data && { voiceInput: input.data }),
     ...(meta !== undefined && { meta }),
     ...options,
   };
@@ -483,7 +504,7 @@ async function handleVoiceToken(
       throw new Error('reserved household room');
     }
     if (hub && device) {
-      hub.devices.bind(sessionId, device, wake !== undefined, context?.driving === true);
+      hub.devices.bind(sessionId, device, wake !== undefined, context?.driving === true, context?.timeZone);
       tracker.trackSession(sessionId);
     }
     const prestart = (backend as Backend & Partial<VoiceSessionPrestarter>).prestartVoiceSession;

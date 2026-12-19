@@ -1,11 +1,25 @@
 import { z } from 'zod';
 
 import type { Turn } from './backend.ts';
+import { isReservedHouseSession } from './house-session.ts';
+
+// The duplex worker serializes the current request separately from interrupted audio.
+const houseEnvelope = z.strictObject({ previous: z.unknown(), request: z.string().max(500) });
 
 // The phone worker sends a persona, instructions and recent history before
 // the current question. None of that surrounding text is a search query.
 export function recallQuestion(turn: Turn): string | undefined {
   const { sessionId, meta, text } = turn;
+  if (isReservedHouseSession(sessionId) && meta?.surface === 'home-assistant' &&
+      text.includes('\nAnswer only the current request. ')) {
+    try {
+      const envelope = houseEnvelope.parse(JSON.parse(text.slice(text.lastIndexOf('\n') + 1)));
+      const question = envelope.request.trim();
+      return question && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(envelope.request) ? question : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   if ((sessionId.startsWith('ha-') && meta?.surface === 'home-assistant') ||
       (sessionId.startsWith('chat-') && meta?.surface === 'chat')) {
     const question = text.trim();
@@ -13,6 +27,7 @@ export function recallQuestion(turn: Turn): string | undefined {
   }
   if (!sessionId.startsWith('voice-android-') || meta?.surface !== 'voice' ||
       (meta.user !== 'josh' && meta.user !== 'justin') || meta.voice_mode !== 'normal') return undefined;
+  if (turn.voiceInput) return turn.voiceInput.question;
   const parts = text.split('\n\nQuestion:\n');
   if (parts.length !== 2) return undefined;
   const question = parts[1]?.trim();

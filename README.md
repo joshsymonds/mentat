@@ -81,7 +81,29 @@ devices with readings from the last five minutes contribute. A count covers
 reporting entities and can be incomplete. The snapshot grants no permissions.
 The experimental duplex path does not send these observations.
 
-Ordinary Assist sessions (`ha-`), prestarted phone or desktop voice calls
+### Voice routing
+
+Registered Android calls and household speakers use the same local clock
+and date answers when the current question reaches Mentat. The phone sends
+its time zone at call start. A missing or invalid zone uses the home clock.
+English phone requests for a single unambiguous timer go to that phone.
+Android can confirm launching its timer app. Speaker timers stay on Assist.
+
+The worker supplies a separate current utterance and a unique turn ID for
+eligible English calls. The daemon only accepts these from a registered
+worker on a bound phone call. It checks that the utterance matches the last
+question, then reserves the ID for the call's lifetime. History cannot
+trigger this dispatch. Simple household requests go to the loopback Assist
+intent endpoint using the existing Home Assistant credential. Name a room
+or device, for example “turn on the kitchen lights”. Assist checks exposed
+targets and restricts control to lights, fans, climate and media players.
+Only a definite miss falls through to the upstream model. An uncertain
+outcome ends the turn without a retry. The model keeps each surface's
+existing tool permissions. No local generative model is used.
+
+### Shared everyday recall
+
+Assist sessions (`ha-`), verified duplex speaker requests, prestarted phone or desktop voice calls
 (`voice-android-`) and text chats (`chat-` with surface `chat`) can use the same
 everyday facts. The daemon never loads the whole index into a conversation's
 system prompt. Only the current question drives automatic recall. A named

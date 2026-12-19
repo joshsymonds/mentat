@@ -28,6 +28,8 @@ export interface Turn {
    * it buys (the live backend maps it to a CLI session).
    */
   sessionId: string;
+  /** Current utterance from an authenticated worker on a bound call. */
+  voiceInput?: { id: string; question: string };
   /** The user's utterance. */
   text: string;
   /**

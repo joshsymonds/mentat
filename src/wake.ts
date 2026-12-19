@@ -1,4 +1,6 @@
-const COLLECT_MS = 200;
+// Include the satellite's pre-roll upload and second-stage verification.
+// Phones submit immediately, including while idle.
+const COLLECT_MS = 600;
 const COOLDOWN_MS = 2_000;
 const GRANT_MS = 5_000;
 const MAX_PENDING = 64;
@@ -16,6 +18,7 @@ interface Candidate {
   kind: Kind;
   device: string;
   priority: number;
+  quality: number;
   confidence: number;
 }
 
@@ -29,8 +32,9 @@ const satelliteFields = [...phoneFields, 'satellite'];
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function exactFields(body: unknown, fields: string[]): body is Record<string, unknown> {
-  return typeof body === 'object' && body !== null && !Array.isArray(body) &&
-    Reflect.ownKeys(body).length === fields.length && fields.every(key => Object.hasOwn(body, key));
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return false;
+  const expected = Object.hasOwn(body, 'quality') ? fields.length + 1 : fields.length;
+  return Reflect.ownKeys(body).length === expected && fields.every(key => Object.hasOwn(body, key));
 }
 
 // The caller authenticates the phone or HA group. Only HA can name an
@@ -42,6 +46,10 @@ function candidate(device: unknown, kind: unknown, body: unknown): Candidate | u
       !exactFields(body, kind === 'phone' ? phoneFields : satelliteFields)) return undefined;
 
   const { id, confidence, active, headset } = body;
+  const measured = Object.hasOwn(body, 'quality');
+  const quality = measured ? body.quality : -1;
+  if (typeof quality !== 'number' || !Number.isInteger(quality) ||
+      (measured && (quality < 0 || quality > 100))) return undefined;
   if (typeof id !== 'string' || !uuidV4.test(id) ||
       typeof confidence !== 'number' || !Number.isFinite(confidence) ||
       confidence < 0 || confidence > 1 ||
@@ -51,13 +59,15 @@ function candidate(device: unknown, kind: unknown, body: unknown): Candidate | u
     const { satellite } = body;
     if (typeof satellite !== 'string' || satellite.length > 255 ||
         !/^assist_satellite\.[a-z0-9_]+$/.test(satellite)) return undefined;
-    return { id, kind, device: satellite, priority: 1, confidence };
+    return { id, kind, device: satellite, priority: 1, quality, confidence };
   }
-  return { id, kind, device, priority: headset ? 3 : active ? 2 : 0, confidence };
+  return { id, kind, device, priority: headset ? 3 : active ? 2 : 0, quality, confidence };
 }
 
 function compare(a: Candidate, b: Candidate): number {
-  return b.priority - a.priority || b.confidence - a.confidence ||
+  // Only the PCM score is comparable across detectors. Presence and model
+  // confidence break ties or provide compatibility for older installations.
+  return b.quality - a.quality || b.priority - a.priority || b.confidence - a.confidence ||
     (a.device < b.device ? -1 : a.device > b.device ? 1 : 0);
 }
 

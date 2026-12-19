@@ -28,13 +28,20 @@ and synthesis then use the configured upstream services.
 
 ## Election and privacy
 
-One daemon groups claims for 200 ms, then suppresses new claims across the
-household for two seconds. Headsets take precedence, followed by interactive
-unlocked phones, verified room satellites, then idle phones. Idle phones
-wait an additional 350 ms before submitting to allow for satellite verification.
-Audio quality and a stable device ID break ties. This can suppress simultaneous
-requests in different rooms. Delays beyond the cooldown can produce separate
-wakes. Selection cannot reliably tell which person spoke.
+Each participating listener estimates the clarity of the wake using up to
+1.5 seconds of existing detector audio. It compares loud and quiet frames,
+gives some weight to loudness and penalizes clipping. The claim carries an
+integer from 0 to 100. It contains no recording. A gain-controlled microphone
+or sudden background noise can affect this estimate.
+
+Phones submit immediately. The daemon collects claims for 600 ms so the
+satellite can finish verification. The highest measured score wins. Missing
+scores (older apps or less than 300 ms of audio) rank last. Equal scores favor
+headsets, interactive unlocked phones, verified satellites, then idle phones.
+Detector confidence and a stable device ID resolve remaining ties. The daemon
+suppresses additional claims across the household for two seconds. This can
+suppress simultaneous requests in different rooms. Delayed detections beyond
+the cooldown can create separate wakes. Winning identifies a device only.
 
 A winning phone has five seconds to exchange its one-use grant. A lost
 claim, network error or unrecognized response leaves the phone silent.
