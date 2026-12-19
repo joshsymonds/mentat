@@ -206,7 +206,25 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         await sat.worker.close()
         report = await self.finish(proc)
         self.assertEqual((report["corrections"], report["actions"], report["interrupts"]), (1, [0], [0]))
+        self.assertEqual(report["afterLocal"], 0)
         self.assertEqual([call.args[0] for call in self.synth.call_args_list], ["First.", " Second."] * 2)
+
+    async def test_real_channel_local_timer_separates_interrupted_action_from_correction(self):
+        sat = await self.satellite(0)
+        proc = await self.start(sat)
+        await self.ask(sat, "hold")
+        await self.progress(sat, 370)
+        await self.ask(sat, "Actually, set a timer", Local.HANDLED)
+        await self.ask(sat, "Actually, correction, cancel it")
+        await self.progress(sat, 640)
+        await sat.worker.close()
+        report = await self.finish(proc)
+        # Same interrupted action as the direct correction above, but its
+        # speech prefix and result must no longer accompany the correction.
+        self.assertEqual(report["corrections"], 0)
+        self.assertEqual(report["afterLocal"], 1)
+        self.assertEqual((report["turns"], report["children"]), (2, [0, 0]))
+        self.assertEqual((report["actions"], report["interrupts"]), ([0], [0]))
 
     async def test_restart_and_teardown_leave_no_cross_session_canaries(self):
         first = await self.satellite(0)

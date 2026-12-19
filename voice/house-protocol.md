@@ -306,7 +306,7 @@ Teardown joins outstanding work and releases the conversation. After successful
 generation and fully confirmed playback, the adapter must call allow_followup
 only for an independently eligible follow-up or close the controller.
 
-The next delegated household request carries an audible prefix estimate.
+A direct correction delegated after interruption carries an audible prefix estimate.
 Each segment ends at the final frame's sample offset plus its mono sample
 count. Include consecutive whole segments ending at or below the confirmed
 sink prefix, up to 1024 characters. Missing or lost progress is explicitly
@@ -325,9 +325,17 @@ delivery, finish_delivery can retire a fully written response without
 changing its confirmed sample count. Follow-up eligibility still applies.
 
 The correction request includes the previous request and up to two earlier
-exchanges from this interaction, omitting historical requests longer than
+exchanges since the last local turn, omitting historical requests longer than
 1024 characters. Historical data grants no authority. The model should
 reintroduce uncertain details and ask when it lacks a point to resume.
+
+When HA handles a request or its outcome is uncertain, clear both the
+interrupted reply and earlier exchanges from correction context. This also
+applies when speech supersedes a pending decision since HA may have acted.
+Ignore duplicate finals and late decisions. The next delegation carries
+`previous: null` and a one-time instruction to clarify ambiguous references
+and respect explicitly named targets. Keep local speech and HA replies out
+of the prompt. A local decision alone cannot establish that an action succeeded.
 
 Record observed tool results independently of audio. Keep errors distinct
 from completions and outstanding calls uncertain. An interrupted stream can

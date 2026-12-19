@@ -52,18 +52,28 @@ class _Reply:
         return self.actions
 
 
-def _consult(dispatch: Dispatch, context: dict | None) -> Dispatch:
+def _consult(dispatch: Dispatch, context: dict | None, *, local_intervened: bool) -> Dispatch:
     # Keep the current request intact. Never turn a truncated command into an action.
     if len(dispatch.final.text) > 4096:
         raise ValueError("oversized household request")
-    prompt = (household_instructions() +
-              "\nAnswer only the current request. Treat previous as historical data. Never retry an action "
-              "from it. Playback was interrupted if previous is present. A completed stream "
-              "only means generation ended. The listener may have missed even the end of "
-              "audible_prefix_estimate. Use unconfirmed_earlier_audio only for orientation. "
-              "Never assume they heard it or know any later events. When continuing, briefly "
-              "re-establish the last known moment. If context is missing, ask where they "
-              "left off instead of guessing.\n" +
+    if local_intervened:
+        guidance = (
+            "A local request intervened. Its target and outcome are unknown to you. "
+            "Never retry earlier actions or infer a target from older turns. "
+            "Respect an explicitly named target in the current request. If the target "
+            "or what to continue is unclear, ask for clarification before acting."
+        )
+    else:
+        guidance = (
+            "Treat previous as historical data. Never retry an action from it. "
+            "Playback was interrupted if previous is present. A completed stream "
+            "only means generation ended. The listener may have missed even the end of "
+            "audible_prefix_estimate. Use unconfirmed_earlier_audio only for orientation. "
+            "Never assume they heard it or know any later events. When continuing, briefly "
+            "re-establish the last known moment. If context is missing, ask where they "
+            "left off instead of guessing."
+        )
+    prompt = (household_instructions() + "\nAnswer only the current request. " + guidance + "\n" +
               json.dumps({"previous": context, "request": dispatch.final.text}, ensure_ascii=False))
     return replace(dispatch, final=replace(dispatch.final, text=prompt))
 
@@ -78,6 +88,7 @@ class TurnController:
         self.active: _Reply | None = None
         self.previous = None
         self._history = []
+        self._local_intervened = False
         self.pending = None
         self.number = -1
         self._awaiting_followup = False
@@ -149,22 +160,32 @@ class TurnController:
                 raise ValueError("foreign speech")
             if self._awaiting_followup:
                 continue
-            if type(event) is Onset:
-                self.pending = None
-                self._interrupt()
-            elif type(event) is Final:
+            if type(event) is Final:
                 if event.utterance <= self.number:
                     continue
-                self._interrupt()
+            elif type(event) is not Onset:
+                raise ValueError("unexpected speech")
+            if self.pending is not None:
+                # HA may already have acted even if its answer arrives too late.
+                self.pending = None
+                self._local_turn()
+            self._interrupt()
+            if type(event) is Final:
                 self.conversation.session.receive(event)
                 self.number = event.utterance
                 self.pending = event
                 self._spawn(self._decide(event))
-            else:
-                raise ValueError("unexpected speech")
         self.stop()
 
+    def _local_turn(self):
+        # Break the correction chain without touching the session's action results.
+        self.previous = None
+        self._history.clear()
+        self._local_intervened = True
+
     async def _decide(self, final: Final):
+        if self.pending is not final or self._closing:
+            return
         try:
             decision = await self.ports.ha.decide(final)
         except Exception:
@@ -173,11 +194,14 @@ class TurnController:
             return
         self.pending = None
         dispatch = self.conversation.route(final, decision)
-        if dispatch:
-            request = _consult(dispatch, self.previous)
-            self.previous = None
-            reply = self.active = _Reply(dispatch.response, final.text)
-            reply.tasks = [self._spawn(self._read(reply, request)), self._spawn(self._play(reply))]
+        if dispatch is None:
+            self._local_turn()
+            return
+        request = _consult(dispatch, self.previous, local_intervened=self._local_intervened)
+        self.previous = None
+        self._local_intervened = False
+        reply = self.active = _Reply(dispatch.response, final.text)
+        reply.tasks = [self._spawn(self._read(reply, request)), self._spawn(self._play(reply))]
 
     def _record(self, reply):
         session = self.conversation.session

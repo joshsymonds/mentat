@@ -155,6 +155,16 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(self.synth.generated) == expected * 3)
         return self.daemon.requests[-1].response
 
+    async def local(self, token, outcome):
+        before = len(self.daemon.requests)
+        self.ha.decide.side_effect = [outcome]
+        await self.mic(token + ".")
+        await until(lambda: self.ha.decide.await_count == self.speech.number and
+                    self.worker.pending is None)
+        self.ha.decide.side_effect = None
+        self.assertIsNone(self.worker.active)
+        self.assertEqual(len(self.daemon.requests), before)
+
     def request(self):
         text = self.daemon.requests[-1].final.text
         self.assertTrue(text.startswith(household_instructions()))
@@ -347,6 +357,121 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d.final.utterance for d in self.daemon.requests], [6])
         print("HA: handled, uncertain, absent, failed, stale and duplicate dispatches=0")
 
+    async def test_local_timer_breaks_story_context_but_keeps_action_results(self):
+        story = await self.turn("tell the lighthouse story")
+        await self.played(story, 4)
+        events = self.daemon.events[0]
+        events.put_nowait(dict(kind="tool_start", tool="lamp"))
+        events.put_nowait(dict(kind="tool_result", tool="lamp", content="lamp-result"))
+        events.put_nowait(dict(kind="tool_start", tool="blind"))
+        await until(lambda: len(self.worker.active.actions) == 2)
+
+        await self.local("set a timer for local-only tea", Local.HANDLED)
+        self.cancelled(story)
+        self.assertFalse(self.sink.buffer)
+        actions = [dict(tool="lamp", status="completed", content="lamp-result"),
+                   dict(tool="blind", status="uncertain")]
+        self.assertEqual(json.loads(self.conversation.session.result(story)), actions)
+
+        # A duplicate final cannot run the timer again or consume the clarification.
+        self.speech.queue.put_nowait(self.ha.decide.await_args.args[0])
+        followup = await self.turn("cancel it")
+        self.assertEqual(self.request(), dict(previous=None, request="cancel it"))
+        prompt = self.daemon.requests[-1].final.text
+        self.assertIn("A local request intervened", prompt)
+        self.assertIn("ask for clarification before acting", prompt)
+        self.assertIn("Never retry", prompt)
+        for marker in ("lighthouse", "First.", "lamp", "blind", "local-only"):
+            self.assertNotIn(marker, prompt)
+
+        await self.played(followup, 4)
+        await self.turn("cancel the kitchen timer")
+        current = self.request()
+        self.assertEqual(current["request"], "cancel the kitchen timer")
+        self.assertEqual(current["previous"]["prior_request"], "cancel it")
+        self.assertEqual(current["previous"]["audible_prefix_estimate"], "First.")
+        self.assertEqual(current["previous"]["earlier_turns"], [])
+        self.assertNotIn("A local request intervened", self.daemon.requests[-1].final.text)
+        self.assertEqual(json.loads(self.conversation.session.result(story)), actions)
+        self.assertEqual([d.final.utterance for d in self.daemon.requests], [1, 3, 4])
+        self.assertEqual(self.ha.decide.await_count, 4)
+        self.cancelled(story, followup)
+
+    async def test_local_outcomes_never_supply_a_target_or_rewrite_a_named_one(self):
+        interrupted = [await self.turn("tell the lighthouse story")]
+        for outcome, request in (
+            (Local.HANDLED, "continue"),
+            (Local.HANDLED, 'cancel the "kitchen" timer'),
+            (Local.UNCERTAIN, "cancel it"),
+            (None, "continue"),
+            ("unhandled", "cancel it"),
+            ("private-ha-reply", "continue"),
+            (ConnectionError("private-ha-reply"), "stop it"),
+        ):
+            with self.subTest(outcome=outcome):
+                await self.local("local-only request", outcome)
+                interrupted.append(await self.turn(request))
+                self.assertEqual(self.request(), dict(previous=None, request=request))
+                prompt = self.daemon.requests[-1].final.text
+                self.assertIn("target and outcome are unknown", prompt)
+                self.assertIn("explicitly named target", prompt)
+                self.assertNotIn("local-only", prompt)
+                self.assertNotIn("private-ha-reply", prompt)
+        self.assertEqual([d.final.utterance for d in self.daemon.requests],
+                         list(range(1, self.speech.number + 1, 2)))
+        self.cancelled(*interrupted[:-1])
+
+    async def test_onset_before_ha_starts_fences_the_obsolete_local_effect(self):
+        story = await self.turn("tell the lighthouse story")
+        # Queue both before yielding. The old decision task hasn't run yet.
+        self.speech.queue.put_nowait(Final(self.key, 2, "start the timer"))
+        self.speech.queue.put_nowait(Onset(self.key))
+        self.speech.queue.put_nowait(Final(self.key, 3, "cancel it"))
+        await until(lambda: len(self.synth.generated) == 6)
+        self.assertEqual([call.args[0].utterance for call in self.ha.decide.await_args_list], [1, 3])
+        self.assertEqual([d.final.utterance for d in self.daemon.requests], [1, 3])
+        self.assertEqual(self.request(), dict(previous=None, request="cancel it"))
+        self.cancelled(story)
+
+    async def test_superseded_ha_decision_cannot_erase_a_new_direct_interruption(self):
+        story = await self.turn("tell the lighthouse story")
+        release = asyncio.Event()
+        answered = asyncio.Event()
+
+        async def decide(final):
+            if final.utterance == 2:
+                await release.wait()
+                answered.set()
+                return Local.HANDLED
+            return Local.UNHANDLED
+
+        self.ha.decide.side_effect = decide
+        await self.mic("local-only timer.")
+        await until(lambda: self.ha.decide.await_count == 2)
+        # A fresh final can supersede HA without a separate onset.
+        self.speech.queue.put_nowait(Final(self.key, 3, "continue"))
+        await until(lambda: len(self.synth.generated) == 6)
+        self.assertEqual(self.request(), dict(previous=None, request="continue"))
+        self.assertIn("A local request intervened", self.daemon.requests[-1].final.text)
+        newer = self.daemon.requests[-1].response
+        await self.played(newer, 4)
+        self.speech.queue.put_nowait(Onset(self.key))
+        await until(lambda: len(self.sink.discards) == 2)
+        release.set()
+        await until(answered.is_set)
+        self.speech.queue.put_nowait(Final(self.key, 3, "duplicate"))
+        self.speech.queue.put_nowait(Final(self.key, 4, "what did you say"))
+        await until(lambda: len(self.synth.generated) == 9)
+        previous = self.request()["previous"]
+        self.assertEqual(previous["prior_request"], "continue")
+        self.assertEqual(previous["audible_prefix_estimate"], "First.")
+        self.assertEqual(previous["earlier_turns"], [])
+        self.assertEqual([d.final.utterance for d in self.daemon.requests], [1, 3, 4])
+        self.assertEqual([call.args[0].text for call in self.ha.decide.await_args_list], [
+            "tell the lighthouse story", "local-only timer", "continue", "what did you say",
+        ])
+        self.cancelled(story, newer)
+
     async def test_completed_reply_requires_explicit_followup(self):
         self.daemon.text = "First."
         await self.mic("initial.")
@@ -363,6 +488,29 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.daemon.requests[1].admission, first.admission)
         self.assertEqual(self.request(), dict(request="allowed", previous=None))
         self.cancelled()
+
+    async def test_local_turn_also_clears_completed_history_without_extra_cancellation(self):
+        self.daemon.text = "First."
+        await self.mic("old story.")
+        await until(lambda: len(self.sink.frames) == 2)
+        self.daemon.events[0].put_nowait(dict(kind="done", done={"is_error": False}))
+        await self.played(self.daemon.requests[0].response, 4)
+        await until(lambda: self.worker.active is None)
+        self.worker.allow_followup()
+
+        await self.local("start a timer", Local.HANDLED)
+        await self.mic("continue.")
+        await until(lambda: len(self.sink.frames) == 4)
+        self.assertIn("A local request intervened", self.daemon.requests[-1].final.text)
+        self.assertEqual(self.request(), dict(previous=None, request="continue"))
+        self.cancelled()
+
+        await self.mic("what was that.")
+        await until(lambda: len(self.sink.frames) == 6)
+        previous = self.request()["previous"]
+        self.assertEqual(previous["prior_request"], "continue")
+        self.assertEqual(previous["earlier_turns"], [])
+        self.cancelled(self.daemon.requests[1].response)
 
     async def test_prepare_only_one_segment_ahead_and_discard_it_on_interruption(self):
         writing = asyncio.Event()

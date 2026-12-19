@@ -148,6 +148,9 @@ await Promise.all(runs);
 await backend.close();
 clean &&= !markers.some(m => logs.join('').includes(m));
 console.log(JSON.stringify({ clean, children, actions, interrupts, closed, turns: prompts.length,
+  afterLocal: prompts.filter(p => p.includes('A local request intervened.') &&
+    p.endsWith('{"previous": null, "request": "Actually, correction, cancel it orchidX"}') &&
+    !/set a timer|hold orchidX|result-orchidX|First\.|Second\./.test(p)).length,
   bounded: prompts.filter(p => p.includes('"request": "Actually, correction') &&
     p.includes('initial orchidX') && p.includes('First.') && !p.includes('Second.')).length,
   corrections: prompts.filter(p => p.includes('"request": "Actually, correction') &&
