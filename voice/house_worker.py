@@ -86,6 +86,7 @@ class TurnController:
         self.ports = ports
         self.key = conversation.admission.expected.interaction_id
         self.active: _Reply | None = None
+        self._completed: Response | None = None
         self.previous = None
         self._history = []
         self._local_intervened = False
@@ -182,6 +183,12 @@ class TurnController:
         self.previous = None
         self._history.clear()
         self._local_intervened = True
+        # The daemon retains the latest child even after playback completes.
+        # Order its reset before any subsequent dispatch, without flushing audio.
+        if self._completed is not None:
+            cancel = Cancel(self.key, self._completed.response_id)
+            self._completed = None
+            self._spawn(self.ports.daemon.cancel(cancel), cleanup=True)
 
     async def _decide(self, final: Final):
         if self.pending is not final or self._closing:
@@ -214,6 +221,7 @@ class TurnController:
             return
         parser = TurnStream()
         chunks = SpeechChunker()
+        self._completed = None
         async for event in self.ports.daemon.stream(dispatch):
             if self.active is not reply:
                 return
@@ -333,6 +341,7 @@ class TurnController:
             raise ValueError("unfinished household delivery")
         self._remember(reply, self.conversation.session.confirmed)
         self.active = None
+        self._completed = reply.response
         self._awaiting_followup = True
 
     def _retire(self, reply):

@@ -151,6 +151,30 @@ class HouseSpeechTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await room.decision(obs, final, Local.UNHANDLED)
 
+    async def test_only_one_exact_superseded_decision_is_ignored(self):
+        for invalid in ("duplicate", "altered", "foreign"):
+            with self.subTest(invalid=invalid):
+                grant, obs = self.issue()
+                room = await self.open(grant, obs)
+                prior = Final(grant.identity.interaction_id, 0, "timer")
+                fresh = Final(grant.identity.interaction_id, 1, "story")
+                self.requested.clear()
+                old = asyncio.create_task(room.decide(prior))
+                await asyncio.wait_for(self.requested.wait(), 2)
+                new = asyncio.create_task(room.decide(fresh))
+                self.assertIs(await asyncio.wait_for(old, 2), Local.UNCERTAIN)
+                if invalid == "duplicate":
+                    await room.decision(obs, prior, Local.UNHANDLED)
+                    self.assertFalse(new.done())
+                elif invalid == "altered":
+                    prior = replace(prior, text="different")
+                else:
+                    obs = replace(obs, sender_sid="wrong-peer")
+                with self.assertRaises((ValueError, PermissionError)):
+                    await room.decision(obs, prior, Local.HANDLED)
+                self.assertIs(await asyncio.wait_for(new, 2), Local.UNCERTAIN)
+                self.assertTrue(room.speech._closed)
+
     async def test_playback_interruption_needs_words_distinct_from_reply(self):
         grant, obs = self.issue()
         room = await self.open(grant, obs)

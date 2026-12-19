@@ -332,7 +332,11 @@ reintroduce uncertain details and ask when it lacks a point to resume.
 When HA handles a request or its outcome is uncertain, clear both the
 interrupted reply and earlier exchanges from correction context. This also
 applies when speech supersedes a pending decision since HA may have acted.
-Ignore duplicate finals and late decisions. The next delegation carries
+Ignore duplicate finals. The room accepts and discards one exact late
+decision per superseded final for up to 16 pending old requests. A second
+answer, changed final, or foreign sender still closes the room. After
+completed playback a local turn retires the latest private child through
+daemon cancellation alone. The next delegation carries
 `previous: null` and a one-time instruction to clarify ambiguous references
 and respect explicitly named targets. Keep local speech and HA replies out
 of the prompt. A local decision alone cannot establish that an action succeeded.
