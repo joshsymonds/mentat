@@ -1,17 +1,12 @@
 package gg.savecraft.mentat.session
 
 import gg.savecraft.mentat.core.WakeVerdict
-import kotlin.coroutines.CoroutineContext
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
@@ -19,6 +14,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,21 +23,25 @@ class WakeClipTest {
     private val hit = WakeDetection(0.75f, active = true, headset = false)
 
     @Test
-    fun existingReadsEndExactlyAtTheHitAfterMultipleWraps() = runTest {
+    fun fullRingEndsAtPartialTriggerReadAndTailDoesNotEvictHistory() = runTest {
         val clip = WakeClip()
         val end = 2 * 48_000 + 37
         var offset = 0
         var processed = 0
+        val tailLimits = mutableListOf<Int>()
         val result = readWakeFrames(
             clip = clip,
-            read = { frame ->
-                check(offset < end)
+            read = { frame, limit ->
                 frame.fill(999)
-                val count = minOf(1_037, end - offset)
+                val count = if (offset < end) minOf(1_037, end - offset) else {
+                    tailLimits += limit
+                    limit
+                }
                 repeat(count) { frame[it] = (offset++).toShort() }
                 count
             },
             process = { frame, count ->
+                check(processed < end)
                 repeat(count) { assertEquals((processed++).toShort(), frame[it]) }
                 if (processed == end) hit.confidence else null
             },
@@ -49,122 +49,204 @@ class WakeClipTest {
             now = { currentTime },
         )
         assertEquals(hit.confidence, checkNotNull(result), 0f)
-        val expected = ByteArray(96_000) { i ->
+        assertEquals(end, processed)
+        assertEquals(listOf(1_280, 320), tailLimits)
+        assertEquals(end + 1_600, offset)
+        val expected = ByteArray(99_200) { i ->
             val sample = end - 48_000 + i / 2
             (sample shr (8 * (i % 2))).toByte()
         }
         assertArrayEquals(expected, clip.takePcm())
-        assertTrue(clip.takePcm().isEmpty())
+        assertNull(clip.takePcm())
     }
 
     @Test
-    fun coldStartIncludesOnlyRealSamplesAcrossEmptyNonBlockingReads() = runTest {
+    fun coldStartAndFragmentedTailUseOnlyRealSamplesWithoutScoringTheTail() = runTest {
         val clip = WakeClip()
+        val quality = WakeQuality()
         var reads = 0
-        readWakeFrames(
+        val result = readWakeFrames(
             clip = clip,
-            read = { frame ->
+            read = { frame, limit ->
+                frame.fill(999)
                 when (++reads) {
-                    1 -> {
-                        frame[0] = Short.MIN_VALUE
-                        frame[1] = -1
-                        2
+                    1, 2, 3, 4 -> {
+                        frame.fill(-1)
+                        880 // 220 ms, too short to score unless the tail leaks into quality
                     }
-                    2 -> 0
-                    else -> {
-                        frame[0] = 0x1234
+                    5 -> 0
+                    6 -> {
+                        frame[0] = Short.MIN_VALUE
                         1
                     }
+                    7 -> {
+                        frame.fill(0x1234)
+                        1_001
+                    }
+                    8 -> 0
+                    9 -> {
+                        assertEquals(599, limit)
+                        frame.fill(-2)
+                        limit
+                    }
+                    else -> error("read past tail")
                 }
             },
-            process = { _, _ -> if (reads == 3) hit.confidence else null },
+            process = { frame, count ->
+                quality.add(frame, count)
+                if (reads == 6) hit.confidence else null
+            },
             available = { true },
             now = { currentTime },
         )
-        assertArrayEquals(byteArrayOf(0, -128, -1, -1, 0x34, 0x12), clip.takePcm())
+        assertEquals(hit.confidence, checkNotNull(result), 0f)
+        assertEquals(40L, currentTime)
+        assertNull(quality.score())
+        val expected = ByteArray(7_040) { -1 } + byteArrayOf(0, -128) +
+            ByteArray(2_002) { if (it % 2 == 0) 0x34 else 0x12 } +
+            ByteArray(1_198) { if (it % 2 == 0) -2 else -1 }
+        assertArrayEquals(expected, clip.takePcm())
     }
 
     @Test
-    fun stallDropsOldHistoryWithoutResettingDetection() = runTest {
+    fun stallDropsOldHistoryAndRetainsOneSampleOfNewPreRoll() = runTest {
         val clip = WakeClip()
         var time = 0L
         var reads = 0
         readWakeFrames(
             clip = clip,
-            read = { frame ->
-                frame[0] = (++reads).toShort()
-                1
+            read = { frame, limit ->
+                frame.fill(3)
+                if (++reads <= 2) {
+                    frame[0] = reads.toShort()
+                    1
+                } else limit
             },
             process = { _, _ ->
-                time += 2_000
-                if (reads == 2) hit.confidence else null
+                if (reads == 1) {
+                    time += 2_000
+                    null
+                } else hit.confidence
             },
             available = { true },
             now = { time },
         )
-        assertEquals(2, reads)
-        assertArrayEquals(byteArrayOf(2, 0), clip.takePcm())
+        assertArrayEquals(byteArrayOf(2, 0) + ByteArray(3_200) { if (it % 2 == 0) 3 else 0 }, clip.takePcm())
     }
 
     @Test
-    fun gapsFailuresMissingOffersAndStopClearBeforeTheNextCapture() = runTest {
-        val captures = mutableListOf<WakeClip>()
+    fun partialTailTimesOutEvenWithIntermittentProgress() = runTest {
+        for (trickle in listOf(false, true)) {
+            val clip = WakeClip()
+            val start = currentTime
+            var reads = 0
+            val result = readWakeFrames(
+                clip = clip,
+                read = { frame, _ ->
+                    frame[0] = 7
+                    if (++reads <= 2 || (trickle && reads % 2 == 0)) 1 else 0
+                },
+                process = { _, _ -> hit.confidence },
+                available = { true },
+                now = { currentTime },
+            )
+            assertNull(result)
+            assertEquals(500L, currentTime - start)
+            assertCleared(clip)
+        }
+    }
+
+    @Test
+    fun missingLastSampleReadErrorsAndIneligibilityEvenOnFinalReadDiscardEverything() = runTest {
+        for (failure in listOf("error", "overread", "stall", "before", "during", "after")) {
+            val clip = WakeClip()
+            var reads = 0
+            var time = 0L
+            lateinit var buffer: ShortArray
+            val result = readWakeFrames(
+                clip = clip,
+                read = { frame, limit ->
+                    buffer = frame
+                    frame.fill(77)
+                    when (++reads) {
+                        1 -> 1
+                        2 -> 1_280
+                        3 -> 319
+                        4 -> {
+                            assertEquals(1, limit)
+                            if (failure == "stall") time += 2_000
+                            when (failure) {
+                                "error" -> -6
+                                "overread" -> 2
+                                else -> 1
+                            }
+                        }
+                        else -> error("unexpected read")
+                    }
+                },
+                process = { _, _ -> hit.confidence },
+                available = {
+                    when (failure) {
+                        "before" -> reads < 1
+                        "during" -> reads < 2
+                        "after" -> reads < 4
+                        else -> true
+                    }
+                },
+                now = { time },
+            )
+            assertNull(failure, result)
+            val expectedReads = when (failure) {
+                "before" -> 1
+                "during" -> 2
+                else -> 4
+            }
+            assertEquals(expectedReads, reads)
+            assertTrue(buffer.all { it == 0.toShort() })
+            assertCleared(clip)
+        }
+    }
+
+    @Test
+    fun manualTakeoverCancelsAPartialTailWithoutWaitingOrSending() = runTest {
+        val mic = VoiceMicrophone()
+        lateinit var capture: WakeClip
+        lateinit var buffer: ShortArray
+        var reads = 0
         val listener = WakeListener(
             serviceScope = backgroundScope,
             available = { true },
             detect = { clip ->
-                captures += clip
-                clip.add(shortArrayOf(321), 1)
-                when (captures.size) {
-                    1 -> null
-                    2 -> error("lost microphone")
-                    3 -> hit
-                    else -> awaitCancellation()
-                }
+                capture = clip
+                readWakeFrames(
+                    clip = clip,
+                    read = { frame, _ ->
+                        buffer = frame
+                        frame[0] = 42
+                        if (++reads <= 2) 1 else 0
+                    },
+                    process = { _, _ -> hit.confidence },
+                    available = { true },
+                    now = { currentTime },
+                )?.let { hit }
             },
-            claim = { id, _ -> WakeVerdict(id, won = true) },
-            converse = { assertTrue(captures.last().takePcm().isEmpty()) },
+            verify = { _, _, _ -> throw AssertionError("sent interrupted capture") },
+            converse = { throw AssertionError("unexpected call") },
         )
-        val job = backgroundScope.launch { listener.run() }
+        val job = backgroundScope.launch { mic.listen { listener.run() } }
         runCurrent()
-        assertTrue(captures.single().takePcm().isEmpty())
-        advanceTimeBy(1_001)
-        assertTrue(captures[1].takePcm().isEmpty())
-        advanceTimeBy(4_000)
+        assertEquals(3, reads)
+        mic.manual {
+            assertEquals(0L, currentTime)
+            assertTrue(buffer.all { it == 0.toShort() })
+            assertCleared(capture)
+        }
         job.cancelAndJoin()
-        assertEquals(4, captures.size)
-        assertTrue(captures.last().takePcm().isEmpty())
     }
 
     @Test
-    fun timeoutWipesClipWhileTheSocketIsStillBusyAndIgnoresLateOffers() = runTest {
-        lateinit var clip: WakeClip
-        val listener = WakeListener(
-            serviceScope = backgroundScope,
-            available = { true },
-            detect = {
-                clip = it
-                it.add(shortArrayOf(7), 1)
-                hit
-            },
-            claim = { id, _ ->
-                withContext(NonCancellable) { delay(5_000) }
-                WakeVerdict(id, won = true) { throw AssertionError("late upload") }
-            },
-            converse = { throw AssertionError("late call") },
-            uploads = WakeClipUploads(StandardTestDispatcher(testScheduler)),
-        )
-        backgroundScope.launch { listener.run() }
-        advanceTimeBy(3_001)
-        assertTrue(clip.takePcm().isEmpty())
-        advanceTimeBy(2_000)
-    }
-
-    @Test
-    fun uploadNeverBlocksCallsDropsOverlapAndReleasesBuffersEvenOnFailure() = runTest {
-        val worker = PausedDispatcher()
+    fun incompleteCapturesAndErrorsCannotSendOrContaminateTheNextVerification() = runTest {
         val captures = mutableListOf<WakeClip>()
-        val calls = mutableListOf<Long>()
         val sent = mutableListOf<ByteArray>()
         val listener = WakeListener(
             serviceScope = backgroundScope,
@@ -172,66 +254,69 @@ class WakeClipTest {
             detect = { clip ->
                 captures += clip
                 clip.add(shortArrayOf(captures.size.toShort()), 1)
-                hit
-            },
-            claim = { id, _ ->
-                val attempt = captures.size
-                WakeVerdict(id, won = attempt != 3) { pcm ->
-                    assertArrayEquals(byteArrayOf(attempt.toByte(), 0), pcm)
-                    sent += pcm
-                    if (attempt == 1) error("upload failed")
+                clip.addTail(ShortArray(1_599) { 9 }, 1_599)
+                when (captures.size) {
+                    1 -> null
+                    2 -> error("lost microphone")
+                    3 -> hit
+                    4 -> {
+                        clip.addTail(shortArrayOf(-1), 1)
+                        hit
+                    }
+                    else -> awaitCancellation()
                 }
             },
-            converse = { calls += currentTime },
-            uploads = WakeClipUploads(worker),
+            verify = { id, detection, pcm ->
+                assertEquals(hit, detection)
+                assertEquals(4, captures.size)
+                assertCleared(captures.last())
+                assertArrayEquals(byteArrayOf(4, 0) + ByteArray(3_198) { if (it % 2 == 0) 9 else 0 } +
+                    byteArrayOf(-1, -1), pcm)
+                sent += pcm
+                WakeVerdict(id, won = true)
+            },
+            converse = { assertArrayEquals(ByteArray(3_202), sent.single()) },
         )
-        backgroundScope.launch { listener.run() }
-        advanceTimeBy(3_001)
-        assertEquals(listOf(0L, 3_000L), calls)
-        assertTrue(sent.isEmpty())
-        assertTrue(captures[1].takePcm().isEmpty())
-        worker.runOne()
-        assertTrue(captures[0].takePcm().isEmpty())
-        assertArrayEquals(ByteArray(2), sent.single())
-        advanceTimeBy(3_000)
-        worker.runOne()
-        assertEquals(2, sent.size)
-        assertArrayEquals(ByteArray(2), sent.last())
-        assertEquals(2, calls.size)
+        val job = backgroundScope.launch { listener.run() }
+        advanceTimeBy(6_001)
+        job.cancelAndJoin()
+        assertEquals(5, captures.size)
+        assertEquals(1, sent.size)
+        captures.forEach(::assertCleared)
     }
 
     @Test
-    fun stoppingBeforeDispatchWipesTheClipAndFreesTheUploadSlot() {
-        val worker = PausedDispatcher()
-        val uploads = WakeClipUploads(worker)
-        val stopped = Job()
-        val clip = WakeClip()
-        var sent = false
-        clip.add(shortArrayOf(7), 1)
-        assertTrue(uploads.submit(CoroutineScope(stopped), clip) { sent = true })
-        stopped.cancel()
-        worker.runOne()
-        assertTrue(!sent)
-        assertTrue(clip.takePcm().isEmpty())
-
-        val restarted = Job()
-        val next = WakeClip()
-        next.add(shortArrayOf(9), 1)
-        assertTrue(uploads.submit(CoroutineScope(restarted), next) { sent = true })
-        worker.runOne()
-        assertTrue(sent)
-        restarted.complete()
+    fun timeoutDiscardsLateWinAndWipesRequestWhenBlockingWorkExits() = runTest {
+        lateinit var clip: WakeClip
+        lateinit var sent: ByteArray
+        val listener = WakeListener(
+            serviceScope = backgroundScope,
+            available = { true },
+            detect = {
+                clip = it
+                it.add(shortArrayOf(7), 1)
+                it.addTail(ShortArray(1_600) { 8 }, 1_600)
+                hit
+            },
+            verify = { id, _, pcm ->
+                sent = pcm
+                withContext(NonCancellable) { delay(5_000) }
+                WakeVerdict(id, won = true)
+            },
+            converse = { throw AssertionError("late call") },
+        )
+        backgroundScope.launch { listener.run() }
+        advanceTimeBy(3_001)
+        assertCleared(clip)
+        advanceTimeBy(2_000)
+        assertArrayEquals(ByteArray(3_202), sent)
     }
 
-    private class PausedDispatcher : CoroutineDispatcher() {
-        private val queue = ArrayDeque<Runnable>()
-        override fun dispatch(context: CoroutineContext, block: Runnable) {
-            queue.addLast(block)
-        }
-
-        fun runOne() {
-            assertEquals(1, queue.size)
-            queue.removeFirst().run()
-        }
+    private fun assertCleared(clip: WakeClip) {
+        assertEquals(1_600, clip.remainingTail)
+        // A fresh one-sample capture must have no residual pre-roll.
+        clip.add(shortArrayOf(5), 1)
+        clip.addTail(ShortArray(1_600) { 6 }, 1_600)
+        assertEquals(3_202, checkNotNull(clip.takePcm()).size)
     }
 }

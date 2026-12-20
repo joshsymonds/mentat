@@ -1,6 +1,7 @@
 package gg.savecraft.mentat.session
 
 import android.content.Context
+import android.util.Base64
 import androidx.test.core.app.ApplicationProvider
 import gg.savecraft.mentat.BuildConfig
 import gg.savecraft.mentat.core.CallContext
@@ -163,38 +164,47 @@ class DeviceHttpTest {
     private val win = """{"id":"$id","won":true}"""
     private val grant = """{"token":"jwt","room":"r","url":"wss://example.test","expires_at":"2030-01-01T00:00:00Z"}"""
 
-    @Test
-    fun sendsOnlyThePhoneClaimAndAcceptsAnExplicitMatchingWin() {
-        val server = FakeServer()
-        val client = WakeClient(server.http { FakeConnection(it, 200, win) })
-        assertTrue(checkNotNull(client.claim(id, 0.75f, active = true, headset = false)).won)
-
-        val claim = server.requests.single()
-        assertAuthenticated(claim, "POST", "/v1/wake/claim")
-        assertEquals("application/json", claim.getRequestProperty("Content-Type"))
-        val json = JSONObject(claim.body())
-        assertEquals(4, json.length())
-        assertEquals(id, json.get("id"))
-        assertEquals(0.75, (json.get("confidence") as Number).toDouble(), 0.00001)
-        assertEquals(true, json.get("active"))
-        assertEquals(false, json.get("headset"))
-    }
+    private fun audio(size: Int = 3_202) = ByteArray(size) { (it + 127).toByte() }
 
     @Test
-    fun sendsIntegerQualityIncludingZeroWithoutChangingConfidence() {
-        val server = FakeServer()
-        val client = WakeClient(server.http { FakeConnection(it, 200, win) })
-        for (quality in listOf(0, 89, 100)) {
-            assertTrue(checkNotNull(client.claim(id, 0.75f, active = false, headset = false, quality = quality)).won)
-            val json = JSONObject(server.requests.last().body())
-            assertEquals(5, json.length())
-            assertEquals(quality, json.get("quality"))
-            assertEquals(0.75, (json.get("confidence") as Number).toDouble(), 0.00001)
+    fun verificationSendsOneAuthenticatedJsonBodyEvenWithALegacyOfferOnWinOrLoss() {
+        // One-sample startup, both padding lengths, and a full three-second ring.
+        for ((size, quality) in listOf(3_202 to null, 3_204 to 0, 3_206 to 89, 99_200 to 100)) {
+            for (won in listOf(false, true)) {
+                val server = FakeServer()
+                val pcm = audio(size)
+                val offers = if (quality == null) emptyList() else listOf(id)
+                val client = WakeClient(server.http { url ->
+                    FakeConnection(url, 200, """{"won":$won,"id":"$id"}""", offers) {
+                        assertArrayEquals(ByteArray(size), pcm)
+                        val encoded = server.requests.single().largestWrite
+                        assertTrue(encoded.size > size)
+                        assertTrue(encoded.all { it == 0.toByte() })
+                    }
+                })
+                val verdict = checkNotNull(client.verify(id, 0.75f, true, false, pcm, quality))
+                assertEquals(id, verdict.id)
+                assertEquals(won, verdict.won)
+                val request = server.requests.single()
+                assertAuthenticated(request, "POST", "/v1/wake/verify")
+                assertEquals(3_000, request.connectTimeout)
+                assertEquals(3_000, request.readTimeout)
+                assertEquals("application/json", request.getRequestProperty("Content-Type"))
+                assertEquals(request.bytes().size, request.length)
+                val json = JSONObject(request.body())
+                assertEquals(if (quality == null) 5 else 6, json.length())
+                assertEquals(id, json.get("id"))
+                assertEquals(0.75, (json.get("confidence") as Number).toDouble(), 0.00001)
+                assertEquals(true, json.get("active"))
+                assertEquals(false, json.get("headset"))
+                if (quality == null) assertFalse(json.has("quality")) else assertEquals(quality, json.get("quality"))
+                assertEquals(Base64.encodeToString(audio(size), Base64.NO_WRAP), json.get("pcm16le"))
+            }
         }
     }
 
     @Test
-    fun invalidVerdictsCannotAuthorizeAudioEvenWithAnOffer() {
+    fun verificationNeverRetriesOrFallsBackOnInvalidVerdictsOrHttpErrors() {
         val failures = listOf(
             200 to win.replaceFirst("1234", "abcd"),
             200 to """{"won":true}""",
@@ -211,110 +221,76 @@ class DeviceHttpTest {
             201 to win,
             307 to win,
             401 to win,
+            404 to win,
+            405 to win,
             500 to win,
         )
         for ((status, response) in failures) {
             val server = FakeServer()
             val client = WakeClient(server.http { FakeConnection(it, status, response, listOf(id)) })
-            assertNull("HTTP $status, $response", client.claim(id, 1f, false, true))
-            assertAuthenticated(server.requests.single(), "POST", "/v1/wake/claim")
+            assertNull("HTTP $status, $response", client.verify(id, 1f, false, true, audio()))
+            assertAuthenticated(server.requests.single(), "POST", "/v1/wake/verify")
         }
         val server = FakeServer()
         val timeout = WakeClient(server.http { url ->
             FakeConnection(url, 200, win) { throw SocketTimeoutException() }
         })
-        assertNull(timeout.claim(id, 0f, false, false))
-        assertTrue(server.requests.single().disconnected)
+        assertNull(timeout.verify(id, 0f, false, false, audio()))
+        assertAuthenticated(server.requests.single(), "POST", "/v1/wake/verify")
     }
 
     @Test
-    fun onlyOneExactOfferCanAuthorizeAClipForEitherVerdict() {
-        for (won in listOf(false, true)) {
-            for (offers in listOf(
-                emptyList(), listOf(id.uppercase()), listOf(id.replaceFirst("1234", "abcd")),
-                listOf(" $id"), listOf("$id,$id"), listOf(id, id),
-            )) {
-                val server = FakeServer()
-                val client = WakeClient(server.http {
-                    FakeConnection(it, 200, """{"id":"$id","won":$won}""", offers)
-                })
-                val verdict = checkNotNull(client.claim(id, 0.5f, false, true))
-                assertEquals(won, verdict.won)
-                assertNull(verdict.uploadClip)
-                assertAuthenticated(server.requests.single(), "POST", "/v1/wake/claim")
-            }
-        }
+    fun failedConnectionNeverFallsBackAndClearsAudio() {
+        var attempts = 0
+        val client = WakeClient(MentatHttp(base, token) { url ->
+            assertEquals("$base/v1/wake/verify", url.toString())
+            attempts++
+            throw SocketTimeoutException()
+        })
+        val pcm = audio()
+        assertNull(client.verify(id, 0.5f, false, true, pcm))
+        assertEquals(1, attempts)
+        assertArrayEquals(ByteArray(pcm.size), pcm)
     }
 
     @Test
-    fun authorizedWinAndLossAllowSeparateFixedLengthBinaryPosts() {
-        for (won in listOf(false, true)) {
-            val server = FakeServer()
-            val client = WakeClient(server.http { url ->
-                if (server.requests.isEmpty()) FakeConnection(url, 200, """{"won":$won,"id":"$id"}""", listOf(id))
-                else FakeConnection(url, 204, "")
-            })
-            val verdict = checkNotNull(client.claim(id, 0.75f, true, false, 89))
-            assertEquals(id, verdict.id)
-            assertEquals(won, verdict.won)
-            val claim = server.requests.single()
-            assertAuthenticated(claim, "POST", "/v1/wake/claim")
-            assertEquals(3_000, claim.connectTimeout)
-            assertEquals(3_000, claim.readTimeout)
-            assertEquals(5, JSONObject(claim.body()).length())
-            assertEquals(89, JSONObject(claim.body()).get("quality"))
-
-            val upload = checkNotNull(verdict.uploadClip)
-            for (length in listOf(0, 1, 3, 96_002)) {
-                assertThrows(IllegalArgumentException::class.java) { upload(ByteArray(length)) }
-            }
-            val pcm = ByteArray(if (won) 96_000 else 2) { (it + 127).toByte() }
-            val expected = pcm.copyOf()
-            upload(pcm)
-            val clip = server.requests.drop(1).single()
-            assertAuthenticated(clip, "POST", "/v1/wake/clip", id)
-            assertEquals("application/octet-stream", clip.getRequestProperty("Content-Type"))
-            assertEquals(pcm.size, clip.length)
-            assertArrayEquals(expected, clip.bytes())
-            assertArrayEquals(ByteArray(pcm.size), pcm)
-            assertTrue(clip.connectTimeout in 1..2_000)
-            assertTrue(clip.readTimeout in 1..2_000)
-        }
+    fun enrollmentChangeDuringConnectPreventsSendingAudio() {
+        val server = FakeServer()
+        var enrolled = true
+        val client = WakeClient(server.http {
+            enrolled = false
+            FakeConnection(it, 200, win)
+        })
+        val pcm = audio()
+        assertNull(client.verify(id, 0.5f, false, true, pcm) { enrolled })
+        assertArrayEquals(ByteArray(pcm.size), pcm)
+        val request = server.requests.single()
+        assertTrue(request.disconnected)
+        assertEquals("", request.body())
     }
 
     @Test
-    fun unexpectedClipStatusAndTimeoutNeverRetryOrChangeAWin() {
-        for (status in listOf(200, 307, 401, 503, null)) {
-            val server = FakeServer()
-            val client = WakeClient(server.http { url ->
-                if (server.requests.isEmpty()) FakeConnection(url, 200, win, listOf(id))
-                else FakeConnection(url, status ?: 204, "") { if (status == null) throw SocketTimeoutException() }
-            })
-            val verdict = checkNotNull(client.claim(id, 0.5f, false, true))
-            val upload = checkNotNull(verdict.uploadClip)
-            assertThrows(Exception::class.java) { upload(byteArrayOf(1, 2)) }
-            assertTrue(verdict.won)
-            assertAuthenticated(server.requests.drop(1).single(), "POST", "/v1/wake/clip", id)
-        }
-    }
-
-    @Test
-    fun rejectsBadClaimsAndCredentialsBeforeOpeningAConnection() {
+    fun rejectsInvalidAudioMetadataAndCredentialsBeforeOpeningAConnection() {
         val server = FakeServer()
         val http = server.http { throw AssertionError("Unexpected connection") }
         val client = WakeClient(http)
+        for (size in listOf(0, 2, 3_198, 3_200, 3_201, 3_203, 99_199, 99_201, 99_202)) {
+            val pcm = audio(size)
+            assertNull(client.verify(id, 0.5f, false, false, pcm))
+            assertArrayEquals(ByteArray(size), pcm)
+        }
         for (confidence in listOf(-0.1f, 1.01f, Float.NaN, Float.POSITIVE_INFINITY)) {
-            assertNull(client.claim(id, confidence, false, false))
+            assertNull(client.verify(id, confidence, false, false, audio()))
         }
         for (quality in listOf(-1, 101)) {
-            assertNull(client.claim(id, 0.5f, false, false, quality))
+            assertNull(client.verify(id, 0.5f, false, false, audio(), quality))
         }
         for (bad in listOf("", id.uppercase(), id.replace("-4", "-3"), id.replace("-9", "-0"), "$id\n")) {
-            assertNull(client.claim(bad, 0.5f, false, false))
+            assertNull(client.verify(bad, 0.5f, false, false, audio()))
             assertThrows(TokenFetchException::class.java) { voice(http, bad).fetch() }
         }
         val legacy = server.http(deviceToken = null) { throw AssertionError("Unexpected connection") }
-        assertNull(WakeClient(legacy).claim(id, 0.5f, false, false))
+        assertNull(WakeClient(legacy).verify(id, 0.5f, false, false, audio()))
         assertThrows(TokenFetchException::class.java) { voice(legacy, id).fetch() }
 
         for ((url, credential) in listOf(
@@ -326,7 +302,7 @@ class DeviceHttpTest {
             base to "$token\r\n",
         )) {
             val invalid = server.http(url, credential) { throw AssertionError("Unexpected connection") }
-            assertNull(WakeClient(invalid).claim(id, 0.5f, false, false))
+            assertNull(WakeClient(invalid).verify(id, 0.5f, false, false, audio()))
             assertThrows(TokenFetchException::class.java) { voice(invalid, null).fetch() }
             assertThrows(IllegalArgumentException::class.java) { HttpCommandStream(url, deviceToken = credential) }
         }
@@ -426,7 +402,14 @@ class DeviceHttpTest {
         private val offers: List<String> = emptyList(),
         private val onResponse: () -> Unit = {},
     ) : HttpURLConnection(url) {
-        private val output = ByteArrayOutputStream()
+        var largestWrite = ByteArray(0)
+            private set
+        private val output: ByteArrayOutputStream = object : ByteArrayOutputStream() {
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                if (bytes.size > largestWrite.size) largestWrite = bytes
+                super.write(bytes, offset, length)
+            }
+        }
         var disconnected = false
         val length get() = fixedContentLength
         fun bytes() = output.toByteArray()

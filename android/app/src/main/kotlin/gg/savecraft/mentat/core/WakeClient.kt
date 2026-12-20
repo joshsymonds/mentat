@@ -3,53 +3,81 @@ package gg.savecraft.mentat.core
 import android.util.JsonReader
 import android.util.JsonToken
 import java.net.HttpURLConnection
+import java.util.Base64
 import org.json.JSONObject
 
-/** The optional one-shot POST is bound to the enrollment and ID that received the offer. */
-internal class WakeVerdict(
-    val id: String,
-    val won: Boolean,
-    val uploadClip: ((ByteArray) -> Unit)? = null,
-)
+internal const val WAKE_HISTORY_SAMPLES = 3 * 16_000
+internal const val WAKE_TAIL_SAMPLES = 1_600
+
+internal class WakeVerdict(val id: String, val won: Boolean)
 
 class WakeClient internal constructor(private val http: MentatHttp) {
     constructor(baseUrl: String, deviceToken: String) : this(MentatHttp(baseUrl, deviceToken))
 
-    /** Blocking. A malformed response is distinct from an explicit loss. */
-    internal fun claim(
+    /** Blocking. Consumes and wipes pcm. Only an explicit matching verdict counts. */
+    internal fun verify(
         id: String,
         confidence: Float,
         active: Boolean,
         headset: Boolean,
+        pcm: ByteArray,
         quality: Int? = null,
+        canSend: () -> Boolean = { true },
     ): WakeVerdict? {
-        if (!http.registered || !WAKE_ID.matches(id) || confidence !in 0f..1f) return null
-        if (quality != null && quality !in 0..100) return null
-        return try {
-            val body = JSONObject()
+        try {
+            if (!http.registered || !WAKE_ID.matches(id) || confidence !in 0f..1f) return null
+            if (quality != null && quality !in 0..100) return null
+            val historyBytes = pcm.size - WAKE_TAIL_SAMPLES * Short.SIZE_BYTES
+            if (historyBytes !in 2..(WAKE_HISTORY_SAMPLES * Short.SIZE_BYTES) || historyBytes % 2 != 0) return null
+            if (!canSend()) return null
+            val metadata = JSONObject()
                 .put("id", id)
                 .put("confidence", confidence.toDouble())
                 .put("active", active)
                 .put("headset", headset)
                 .putOpt("quality", quality)
-                .toString().toByteArray(Charsets.UTF_8)
-            val connection = http.open("/v1/wake/claim", TIMEOUT_MILLIS, TIMEOUT_MILLIS)
+            val connection = http.open("/v1/wake/verify", TIMEOUT_MILLIS, TIMEOUT_MILLIS)
             try {
-                connection.postJson(body)
+                if (!connection.sendVerification(metadata, pcm, canSend)) return null
                 if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
                 val bytes = connection.inputStream.use { it.readNBytes(MAX_RESPONSE_BYTES + 1) }
                 if (bytes.size > MAX_RESPONSE_BYTES) return null
-                val won = won(bytes, id) ?: return null
-                if (offersClip(connection, id)) {
-                    WakeVerdict(id, won) { pcm -> postClip(id, pcm) }
-                } else {
-                    WakeVerdict(id, won)
-                }
+                return WakeVerdict(id, won(bytes, id) ?: return null)
             } finally {
                 connection.disconnect()
             }
         } catch (_: Exception) {
-            null
+            return null
+        } finally {
+            pcm.fill(0)
+        }
+    }
+
+    private fun HttpURLConnection.sendVerification(
+        metadata: JSONObject,
+        pcm: ByteArray,
+        canSend: () -> Boolean,
+    ): Boolean {
+        // Keep audio out of immutable strings. Standard base64 needs no JSON escaping.
+        val prefix = (metadata.toString().dropLast(1) + ",\"pcm16le\":\"").toByteArray()
+        val suffix = "\"}".toByteArray()
+        val encoded = Base64.getEncoder().encode(pcm)
+        pcm.fill(0)
+        try {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setFixedLengthStreamingMode(prefix.size + encoded.size + suffix.size)
+            outputStream.use {
+                // Connecting can outlive cancellation or a change of enrollment.
+                if (!canSend()) return false
+                it.write(prefix)
+                it.write(encoded)
+                it.write(suffix)
+            }
+            return true
+        } finally {
+            encoded.fill(0)
         }
     }
 
@@ -75,38 +103,8 @@ class WakeClient internal constructor(private val http: MentatHttp) {
             if (responseId == id && json.peek() == JsonToken.END_DOCUMENT) won else null
         }
 
-    private fun offersClip(connection: HttpURLConnection, id: String): Boolean = try {
-        // Header names are case insensitive. Reject duplicate or combined offers.
-        connection.headerFields.entries
-            .filter { it.key.equals("X-Mentat-Wake-Clip", ignoreCase = true) }
-            .flatMap { it.value }.singleOrNull() == id
-    } catch (_: Exception) {
-        false // A header lookup failure must not change the verdict.
-    }
-
-    private fun postClip(id: String, pcm: ByteArray) {
-        require(pcm.size in 2..96_000 && pcm.size % 2 == 0)
-        val connection = http.open("/v1/wake/clip", CLIP_TIMEOUT_MILLIS, CLIP_TIMEOUT_MILLIS)
-        try {
-            connection.requestMethod = "POST"
-            connection.doOutput = true
-            connection.setRequestProperty("X-Mentat-Wake", id)
-            connection.setRequestProperty("Content-Type", "application/octet-stream")
-            connection.setFixedLengthStreamingMode(pcm.size)
-            connection.outputStream.use {
-                if (Thread.currentThread().isInterrupted) return
-                it.write(pcm)
-                pcm.fill(0) // Release audio before waiting for the response.
-            }
-            check(connection.responseCode == HttpURLConnection.HTTP_NO_CONTENT)
-        } finally {
-            connection.disconnect()
-        }
-    }
-
     private companion object {
         const val TIMEOUT_MILLIS = 3_000
         const val MAX_RESPONSE_BYTES = 1_024
-        const val CLIP_TIMEOUT_MILLIS = 2_000
     }
 }
