@@ -353,7 +353,7 @@ internal class VoiceSessionController(
 }
 
 /** Both services run in the app process. Give an explicit assist priority over
- * detection, outstanding claims, and even a conversation started by wake. */
+ * detection, pending verification, and even a conversation started by wake. */
 internal class VoiceMicrophone {
     private val exclusive = Mutex()
     private val manualUsers = MutableStateFlow(0)

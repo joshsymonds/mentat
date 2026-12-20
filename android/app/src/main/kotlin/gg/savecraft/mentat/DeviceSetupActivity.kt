@@ -146,8 +146,16 @@ class DeviceSetupActivity : ComponentActivity() {
                                 Button(onClick = ::chooseAssistant) { Text("Set Mentat as assistant") }
                             }
                             Text("Hey Google", style = MaterialTheme.typography.titleLarge)
-                            Text("Wake detection runs on this phone and uses extra battery. Turn off Google's own Hey Google listener to avoid a second response. Wait for Mentat’s cue before speaking.")
-                            Text("If your Mentat server requests a diagnostic clip, this phone automatically sends the 3 seconds of audio leading up to detection, even when another device answers. Clips can include nearby speech and may be shorter just after listening starts.")
+                            Text("Listening uses extra battery. Turn off Google's own Hey Google listener to avoid a second response. Wait for Mentat’s cue before speaking.")
+                            Text(
+                                "When this phone detects “Hey Google”, it automatically sends your Mentat server up to " +
+                                    "3 seconds of audio ending at detection plus the next 100 milliseconds. " +
+                                    "The server checks the phrase before choosing which device answers.",
+                            )
+                            Text(
+                                "Audio can include nearby speech, even on false triggers or when another device answers. " +
+                                    "The server excludes the last 100 milliseconds from wake history and skips wake history for Justin’s phone.",
+                            )
                             Text("As your Android assistant, Mentat can resume listening after updates and restarts. Stop listening turns this off.")
                             if (!listening && enabled) {
                                 Text("Listening is paused.")

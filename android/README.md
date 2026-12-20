@@ -21,13 +21,13 @@ phone can trigger it. Mentat does no speaker recognition.
    Use **End session** to return to wake detection or **Stop listening** to
    end both. Manual Assist takes the microphone first.
 
-Wake detection runs locally with a foreground microphone service and a CPU
-wake lock. Expect extra battery use. The detector pauses for calls, music
-and competing recording. The app sends a fresh detection ID, quality score
-and activity and headset flags. The server can also request a separate
-diagnostic clip for that detection, even if the phone loses. Only a winner
-starts an ordinary Mentat voice session. Speech recognition, conversation
-and synthesis then use the configured upstream services.
+A foreground microphone service and a CPU wake lock keep the local detector
+running. Expect extra battery use. The detector pauses for calls, music
+and competing recording. On a local hit, the phone sends a short recording
+to your Mentat server to verify “Hey Google” before choosing which device
+should answer. Only a winner starts an ordinary Mentat voice session. Speech
+recognition, conversation and synthesis then use the configured upstream
+services.
 
 ## Assistant and recovery
 
@@ -47,8 +47,8 @@ needs the settings screen. **Stop listening**, changing the endpoint or
 replacing the enrollment key clears the opt-in.
 
 If listening was already enabled before the upgrade, it stays enabled.
-Diagnostic clips use that same listening setting and the server's permission
-for each wake. There is no additional setup.
+Both phones use server verification whenever listening is enabled. Use
+**Stop listening** to turn off wake detection and capture.
 
 For a disposable Android 16 emulator check, assemble the debug and
 instrumentation APKs, then run `nix develop .#android --command bash
@@ -59,38 +59,39 @@ a fresh emulator, no host audio and a synthetic loopback enrollment.
 
 Each participating listener estimates the clarity of the wake using up to
 1.5 seconds of existing detector audio. It compares loud and quiet frames,
-gives some weight to loudness and penalizes clipping. The claim carries an
-integer from 0 to 100. It contains no recording. A gain-controlled microphone
-or sudden background noise can affect this estimate.
+gives some weight to loudness and penalizes clipping. The phone sends a score
+from 0 to 100 if it has at least 300 ms of detector audio. A gain-controlled
+microphone or sudden background noise can affect this estimate.
 
-Phones submit immediately. The daemon collects claims for 600 ms so the
-satellite can finish verification. The highest measured score wins. Missing
-scores (older apps or less than 300 ms of audio) rank last. Equal scores favor
+Phones and satellites must pass a second wake phrase check before arbitration.
+The highest measured score wins. Missing scores rank last. Equal scores favor
 headsets, interactive unlocked phones, verified satellites, then idle phones.
 Detector confidence and a stable device ID resolve remaining ties. The daemon
 suppresses additional claims across the household for two seconds. This can
 suppress simultaneous requests in different rooms. Delayed detections beyond
 the cooldown can create separate wakes. Winning identifies a device only.
 
-A winning phone has five seconds to exchange its one-use grant. A lost
-claim, network error or unrecognized response leaves the phone silent.
+A winning phone has five seconds to exchange its one-use grant. A failed
+verification, loss, network error or unrecognized response leaves the phone silent.
 A verified satellite can proceed only with its own win in enrolled mode.
 A disabled satellite integration or an unrelated assistant cannot participate.
 
-### Wake diagnostics
+### Wake audio
 
-While listening, the phone keeps a rolling three seconds of microphone audio
-in RAM. A clip ends at the last sample in the read that triggered Hey Google.
-It can include the wake phrase, nearby speech or a false trigger.
-After startup or a break in capture, the clip contains only the available
-history. The listener clears the buffer on capture gaps, resets and stops.
-It never writes clips to disk or logs audio.
+While listening, the phone keeps the last three seconds of microphone audio
+in RAM. Each local trigger freezes the available audio through the triggering
+read. The same recorder captures another 100 ms for verification only. This
+extra audio never reaches the local detector or quality calculation. After
+startup or a capture gap the phone uses only the available history. If it
+cannot capture the entire 100 ms within 500 ms, or listening is interrupted,
+it discards the detection. The phone clears its buffers and never writes
+wake recordings to disk or logs them.
 
-The server can request a clip from Josh's phone for a win or a loss.
-It never offers this permission to Justin's phone. Manual calls do not
-produce wake clips. Uploads are automatic and best effort. The phone
-discards a clip if another upload is in progress, and the call never waits
-for a clip. Use **Stop listening** to turn off wake detection and capture.
+Both Josh’s and Justin’s phones send this audio automatically, including on
+false triggers and when another device wins. It can include nearby speech.
+The server removes the final 100 ms before saving any wake audio to history
+and skips wake history entirely for Justin’s phone. Manual Assist takes
+priority and does not require a wake recording.
 
 ### Call access
 
@@ -114,7 +115,7 @@ patched HA service to a file containing the satellite token. Restart all
 affected services after changing credentials.
 
 Publish only the enrolled loopback listener on port 8487 behind tailnet
-HTTPS. It supports wake claims, diagnostic clips, token issuance, command
+HTTPS. It supports wake verification, token issuance, command
 streams and results. Keep the general API on 8484 private. It trusts local
 chat and MCP callers.
 The worker resolves each room on that loopback API and authenticates voice
@@ -122,14 +123,18 @@ turns. Use the daemon's HTTP mentat MCP server for call-specific routing.
 Calls have separate routes that expire at close or after one hour.
 Other sessions have no default phone in enrolled mode.
 
-The wake claim JSON is unchanged. Only an HTTP 200 response with the matching
-`id`, boolean `won` and a single `X-Mentat-Wake-Clip` header equal to the
-lowercase claim UUID authorizes a separate `POST /v1/wake/clip`. It uses the
-same HTTPS base and enrolled Bearer token, with `X-Mentat-Wake` set to that
-UUID, `Content-Type: application/octet-stream` and an exact `Content-Length`.
-The body is 1 to 48,000 raw signed little-endian PCM16 mono samples at 16 kHz
-(up to 96,000 bytes). The phone expects HTTP 204 and never follows redirects
-or retries a clip.
+Each complete detection makes one `POST /v1/wake/verify` using the enrolled
+Bearer token and `Content-Type: application/json`. The object contains a
+fresh lowercase UUIDv4 `id`, `confidence` from 0 to 1, optional integer
+`quality`, booleans `active` and `headset`, and `pcm16le`. The last field is
+one standard padded base64 string without whitespace. Encode the combined
+audio once as signed little-endian PCM16, 16 kHz mono. The first 2 to
+96,000 bytes (an even count) end at the trigger. Exactly 3,200 bytes
+(1,600 samples) from the same stream follow immediately.
+
+The phone waits up to three seconds for HTTP 200 with exactly the matching
+`id` and a boolean `won`. It never follows redirects, retries a detection,
+falls back to an older endpoint or uploads a separate clip.
 
 The Android build uses the pinned minimal Home Assistant Companion release
 for the native engine. For offline builds, populate the Gradle cache once

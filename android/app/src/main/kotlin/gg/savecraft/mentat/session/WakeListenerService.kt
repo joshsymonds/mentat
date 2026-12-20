@@ -141,14 +141,15 @@ open class WakeListenerService : Service() {
                 audio.available()
             },
             detect = { audio.detect(it, ::configured) },
-            claim = { id, hit ->
+            verify = { id, hit, pcm ->
+                val request = currentCoroutineContext()
                 runInterruptible(Dispatchers.IO) {
-                    if (configured()) client.claim(id, hit.confidence, hit.active, hit.headset, hit.quality)
-                    else null
+                    client.verify(id, hit.confidence, hit.active, hit.headset, pcm, hit.quality) {
+                        request.isActive && configured()
+                    }
                 }
             },
             converse = { id -> converse(id, HttpTokenEndpoint(base, deviceToken = token, wakeId = id)) },
-            configured = ::configured,
         )
         val settingsWatch = serviceScope.launch {
             AppSettings.changes.first { it != revision }
@@ -318,25 +319,23 @@ internal class WakeListener(
     private val serviceScope: CoroutineScope,
     private val available: () -> Boolean,
     private val detect: suspend (WakeClip) -> WakeDetection?,
-    private val claim: suspend (String, WakeDetection) -> WakeVerdict?,
+    private val verify: suspend (String, WakeDetection, ByteArray) -> WakeVerdict?,
     private val converse: suspend (String) -> Unit,
-    private val configured: () -> Boolean = { true },
-    private val uploads: WakeClipUploads = WakeClipUploads.shared,
 ) {
-    private var pendingClaim: Job? = null
+    private var pendingVerification: Job? = null
 
     suspend fun run() {
         var failures = 0
         while (true) {
             currentCoroutineContext().ensureActive()
             try {
-                if (pendingClaim?.isCompleted == false || !available()) {
+                if (pendingVerification?.isCompleted == false || !available()) {
                     delay(1_000)
                     continue
                 }
-                val verdict = detectAndClaim()
+                val verdict = detectAndVerify()
                 if (verdict == null) {
-                    // Another app took the microphone during detection.
+                    // Capture was interrupted or incomplete.
                     delay(1_000)
                     continue
                 }
@@ -357,36 +356,26 @@ internal class WakeListener(
         }
     }
 
-    private suspend fun detectAndClaim(): WakeVerdict? {
-        // Keep PCM out of the blocking claim, which can outlive this capture.
+    private suspend fun detectAndVerify(): WakeVerdict? {
         val clip = WakeClip()
-        var transferred = false
         try {
             val detection = detect(clip) ?: return null
+            currentCoroutineContext().ensureActive()
             require(detection.confidence in 0f..1f)
             val id = UUID.randomUUID().toString()
-            val verdict = requestClaim(id, detection) ?: return WakeVerdict(id, false)
-            currentCoroutineContext().ensureActive()
-            verdict.uploadClip?.let { upload ->
-                transferred = uploads.submit(serviceScope, clip) { pcm ->
-                    if (configured()) upload(pcm)
-                }
+            val pcm = clip.takePcm() ?: return null
+            // Manual takeover must never wait for a blocking socket. The request
+            // owns the PCM until it exits, including cancellation before dispatch.
+            val request = serviceScope.async { verify(id, detection, pcm) }
+            request.invokeOnCompletion { pcm.fill(0) }
+            pendingVerification = request
+            try {
+                return withTimeoutOrNull(3_000) { request.await() } ?: WakeVerdict(id, false)
+            } finally {
+                request.cancel()
             }
-            return verdict
         } finally {
-            if (!transferred) clip.clear()
-        }
-    }
-
-    private suspend fun requestClaim(id: String, detection: WakeDetection): WakeVerdict? {
-        // A blocking HTTP call can outlive coroutine cancellation. Never wait
-        // for its socket on manual takeover, nor queue requests behind it.
-        val request = serviceScope.async { claim(id, detection) }
-        pendingClaim = request
-        return try {
-            withTimeoutOrNull(3_000) { request.await() }
-        } finally {
-            request.cancel()
+            clip.clear()
         }
     }
 }
@@ -459,7 +448,7 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
             val quality = WakeQuality()
             val confidence = readWakeFrames(
                 clip = clip,
-                read = { recorder.read(it, 0, it.size, AudioRecord.READ_NON_BLOCKING) },
+                read = { frame, limit -> recorder.read(frame, 0, limit, AudioRecord.READ_NON_BLOCKING) },
                 process = { samples, count ->
                     quality.add(samples, count)
                     model.process(samples, count)
@@ -506,15 +495,17 @@ internal fun isHeadset(type: Int?) = when (type) {
 
 private const val FRAME = 1_280 // up to 80 ms at 16 kHz
 private const val STALL_MILLIS = 2_000L
+private const val TAIL_TIMEOUT_MILLIS = 500L
 
 internal suspend fun readWakeFrames(
-    read: (ShortArray) -> Int,
+    read: (ShortArray, Int) -> Int,
     process: (ShortArray, Int) -> Float?,
     available: () -> Boolean,
     clip: WakeClip,
     now: () -> Long = SystemClock::elapsedRealtime,
 ): Float? {
     val frame = ShortArray(FRAME)
+    var complete = false
     var lastData = now()
     var nextCheck = lastData
     try {
@@ -525,7 +516,7 @@ internal suspend fun readWakeFrames(
                 if (!available()) return null
                 nextCheck = time + 250
             }
-            val count = read(frame)
+            val count = read(frame, frame.size)
             check(count in 0..frame.size)
             if (count == 0) {
                 check(time - lastData < STALL_MILLIS)
@@ -537,9 +528,26 @@ internal suspend fun readWakeFrames(
             if (time - lastData >= STALL_MILLIS) clip.clear()
             lastData = time
             clip.add(frame, count)
-            process(frame, count)?.let { return if (available()) it else null }
+            val confidence = process(frame, count) ?: continue
+
+            // Read only the next 100 ms on this recorder. Bound the whole tail
+            // from the triggering read, even if data trickles in or we resume late.
+            val deadline = lastData + TAIL_TIMEOUT_MILLIS
+            while (clip.remainingTail > 0) {
+                currentCoroutineContext().ensureActive()
+                if (!available() || now() >= deadline) return null
+                val limit = minOf(frame.size, clip.remainingTail)
+                val received = read(frame, limit)
+                if (received !in 0..limit) return null
+                if (received == 0) delay(20) else clip.addTail(frame, received)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!available() || now() >= deadline) return null
+            complete = true
+            return confidence
         }
     } finally {
         frame.fill(0)
+        if (!complete) clip.clear()
     }
 }

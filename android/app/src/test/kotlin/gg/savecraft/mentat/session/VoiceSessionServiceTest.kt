@@ -566,6 +566,12 @@ class WakeListenerTest {
             TokenGrant("test-token", "room", "wss://example.test", "2999-01-01T00:00:00Z")
     }
 
+    private fun detection(clip: WakeClip): WakeDetection {
+        clip.add(shortArrayOf(7), 1)
+        clip.addTail(ShortArray(1_600) { 9 }, 1_600)
+        return hit
+    }
+
     @Test
     fun partialPcmReadsUseActualCountAndClearTheReusableBuffer() = runTest {
         lateinit var buffer: ShortArray
@@ -573,13 +579,14 @@ class WakeListenerTest {
         val sizes = mutableListOf<Int>()
         val result = readWakeFrames(
             clip = WakeClip(),
-            read = { frame ->
+            read = { frame, limit ->
                 buffer = frame
                 frame[0] = 123
                 when (++reads) {
                     1 -> 0
                     2 -> 320
-                    else -> 17
+                    3 -> 17
+                    else -> limit
                 }
             },
             process = { frame, size ->
@@ -602,7 +609,7 @@ class WakeListenerTest {
         var free = true
         val result = readWakeFrames(
             clip = WakeClip(),
-            read = { 12 },
+            read = { _, _ -> 12 },
             process = { _, _ ->
                 free = false
                 hit.confidence
@@ -613,7 +620,7 @@ class WakeListenerTest {
         assertNull(result)
         for (code in listOf(-6, 0)) {
             val error = runCatching {
-                readWakeFrames({ code }, { _, _ -> error("invalid PCM") }, { true }, WakeClip(), { currentTime })
+                readWakeFrames({ _, _ -> code }, { _, _ -> error("invalid PCM") }, { true }, WakeClip(), { currentTime })
             }.exceptionOrNull()
             assertTrue(error is IllegalStateException)
         }
@@ -637,15 +644,16 @@ class WakeListenerTest {
     }
 
     @Test
-    fun onlyAWinningClaimStartsOneRoomWithItsOwnIdThenDetectionResumes() = runTest {
+    fun onlyAWinningVerificationStartsOneRoomWithItsOwnIdThenDetectionResumes() = runTest {
         val ids = mutableListOf<String>()
         val calls = mutableListOf<String>()
         val finish = CompletableDeferred<Unit>()
         val loop = WakeListener(
             serviceScope = backgroundScope,
             available = { true },
-            detect = { hit },
-            claim = { id, detection ->
+            detect = { detection(it) },
+            verify = { id, detection, pcm ->
+                assertEquals(3_202, pcm.size)
                 assertEquals(hit, detection)
                 assertEquals(4, UUID.fromString(id).version())
                 assertEquals(id, UUID.fromString(id).toString())
@@ -672,14 +680,14 @@ class WakeListenerTest {
     }
 
     @Test
-    fun slowWinnerIsIgnoredAndNeverOverlapsTheNextClaim() = runTest {
+    fun slowWinnerIsIgnoredAndNeverOverlapsTheNextVerification() = runTest {
         var requests = 0
         var calls = 0
         val loop = WakeListener(
             serviceScope = backgroundScope,
             available = { true },
-            detect = { hit },
-            claim = { id, _ ->
+            detect = { detection(it) },
+            verify = { id, _, _ ->
                 requests++
                 withContext(NonCancellable) { delay(10_000) }
                 WakeVerdict(id, won = true)
@@ -703,9 +711,9 @@ class WakeListenerTest {
             available = { free },
             detect = {
                 recordings++
-                hit
+                detection(it)
             },
-            claim = { id, _ ->
+            verify = { id, _, _ ->
                 free = false
                 WakeVerdict(id, won = true)
             },
@@ -734,7 +742,7 @@ class WakeListenerTest {
                     else -> error("recorder unavailable")
                 }
             },
-            claim = { _, _ -> throw AssertionError("invalid detection claimed") },
+            verify = { _, _, _ -> throw AssertionError("invalid detection verified") },
             converse = { throw AssertionError("invalid detection won") },
         )
         val error = runCatching { loop.run() }.exceptionOrNull()
@@ -774,17 +782,17 @@ class WakeListenerTest {
     }
 
     @Test
-    fun manualAssistDoesNotWaitForOrHonorAnOutstandingClaim() = runTest {
+    fun manualAssistDoesNotWaitForOrHonorAnOutstandingVerification() = runTest {
         val mic = VoiceMicrophone()
         val loop = WakeListener(
             serviceScope = backgroundScope,
             available = { true },
-            detect = { hit },
-            claim = { id, _ ->
+            detect = { detection(it) },
+            verify = { id, _, _ ->
                 withContext(NonCancellable) { delay(1_500) }
                 WakeVerdict(id, won = true)
             },
-            converse = { throw AssertionError("stale claim honored") },
+            converse = { throw AssertionError("stale verification honored") },
         )
         backgroundScope.launch { mic.listen { loop.run() } }
         runCurrent()
@@ -973,7 +981,7 @@ class WakeListenerServiceTest {
         override suspend fun listen() {
             starts++
             won.await()
-            converse("claim", object : TokenEndpoint {
+            converse("wake-id", object : TokenEndpoint {
                 override fun fetch(context: CallContext?) = error("no network")
             })
             awaitCancellation()
