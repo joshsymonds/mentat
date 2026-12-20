@@ -424,8 +424,23 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
 
     // No audio focus, route changes, or attempts to displace other recorders.
     fun available(recording: Boolean = false): Boolean =
+        microphoneAvailable(recording) && !hasAudibleMedia()
+
+    private fun microphoneAvailable(recording: Boolean): Boolean =
         audio.mode == AudioManager.MODE_NORMAL && !audio.isMicrophoneMute &&
-            !audio.isMusicActive && audio.activeRecordingConfigurations.size <= (if (recording) 1 else 0)
+            audio.activeRecordingConfigurations.size <= (if (recording) 1 else 0)
+
+    private fun hasAudibleMedia(): Boolean {
+        if (!audio.isMusicActive || audio.isStreamMute(AudioManager.STREAM_MUSIC) ||
+            audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+        ) return false
+
+        // Muted autoplay still drives isMusicActive. Android omits client-muted
+        // players from the public list. Ignore unrelated sounds such as alerts.
+        return audio.activePlaybackConfigurations.any {
+            it.audioAttributes.volumeControlStream == AudioManager.STREAM_MUSIC
+        }
+    }
 
     suspend fun detect(clip: WakeClip, configured: () -> Boolean): WakeDetection? = withContext(Dispatchers.IO) {
         val model = detector.value
@@ -445,7 +460,7 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
             check(recorder.state == AudioRecord.STATE_INITIALIZED)
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-            val quality = WakeQuality()
+            var quality = WakeQuality()
             val confidence = readWakeFrames(
                 clip = clip,
                 read = { frame, limit -> recorder.read(frame, 0, limit, AudioRecord.READ_NON_BLOCKING) },
@@ -454,8 +469,13 @@ internal class WakeAudio(private val context: Context) : AutoCloseable {
                     model.process(samples, count)
                 },
                 available = {
-                    configured() && available(recording = true) &&
+                    configured() && microphoneAvailable(recording = true) &&
                         recorder.activeRecordingConfiguration?.isClientSilenced != true
+                },
+                mediaActive = ::hasAudibleMedia,
+                resetDetector = {
+                    model.reset()
+                    quality = WakeQuality()
                 },
             ) ?: return@withContext null
             // No permission to read global app usage. Use the current display
@@ -496,6 +516,7 @@ internal fun isHeadset(type: Int?) = when (type) {
 private const val FRAME = 1_280 // up to 80 ms at 16 kHz
 private const val STALL_MILLIS = 2_000L
 private const val TAIL_TIMEOUT_MILLIS = 500L
+private const val MEDIA_SETTLE_MILLIS = 300L
 
 internal suspend fun readWakeFrames(
     read: (ShortArray, Int) -> Int,
@@ -503,18 +524,32 @@ internal suspend fun readWakeFrames(
     available: () -> Boolean,
     clip: WakeClip,
     now: () -> Long = SystemClock::elapsedRealtime,
+    mediaActive: () -> Boolean = { false },
+    resetDetector: () -> Unit = {},
 ): Float? {
     val frame = ShortArray(FRAME)
     var complete = false
     var lastData = now()
     var nextCheck = lastData
+    var confirmingMedia = false
     try {
         while (true) {
             currentCoroutineContext().ensureActive()
             val time = now()
             if (time >= nextCheck) {
                 if (!available()) return null
-                nextCheck = time + 250
+                // Playback can start before Android reports the player's mute.
+                // Drain and discard PCM until a second check confirms playback.
+                if (mediaActive()) {
+                    if (confirmingMedia) return null
+                    confirmingMedia = true
+                    clip.clear()
+                    resetDetector()
+                    nextCheck = time + MEDIA_SETTLE_MILLIS
+                } else {
+                    confirmingMedia = false
+                    nextCheck = time + 250
+                }
             }
             val count = read(frame, frame.size)
             check(count in 0..frame.size)
@@ -527,6 +562,7 @@ internal suspend fun readWakeFrames(
             // even if the first read on resuming already has data.
             if (time - lastData >= STALL_MILLIS) clip.clear()
             lastData = time
+            if (confirmingMedia) continue
             clip.add(frame, count)
             val confidence = process(frame, count) ?: continue
 
@@ -535,14 +571,14 @@ internal suspend fun readWakeFrames(
             val deadline = lastData + TAIL_TIMEOUT_MILLIS
             while (clip.remainingTail > 0) {
                 currentCoroutineContext().ensureActive()
-                if (!available() || now() >= deadline) return null
+                if (!available() || mediaActive() || now() >= deadline) return null
                 val limit = minOf(frame.size, clip.remainingTail)
                 val received = read(frame, limit)
                 if (received !in 0..limit) return null
                 if (received == 0) delay(20) else clip.addTail(frame, received)
             }
             currentCoroutineContext().ensureActive()
-            if (!available() || now() >= deadline) return null
+            if (!available() || mediaActive() || now() >= deadline) return null
             complete = true
             return confidence
         }

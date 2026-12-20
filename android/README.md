@@ -22,8 +22,9 @@ phone can trigger it. Mentat does no speaker recognition.
    end both. Manual Assist takes the microphone first.
 
 A foreground microphone service and a CPU wake lock keep the local detector
-running. Expect extra battery use. The detector pauses for calls, music
-and competing recording. On a local hit, the phone sends a short recording
+running. Expect extra battery use. The detector pauses for calls, audible media
+and competing recording. Muted autoplay and a muted or zero-volume media
+stream leave wake detection running. On a local hit, the phone sends a short recording
 to your Mentat server to verify “Hey Google” before choosing which device
 should answer. Only a winner starts an ordinary Mentat voice session. Speech
 recognition, conversation and synthesis then use the configured upstream

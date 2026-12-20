@@ -23,6 +23,56 @@ class WakeClipTest {
     private val hit = WakeDetection(0.75f, active = true, headset = false)
 
     @Test
+    fun lateMuteReportKeepsRecorderButDropsAudioAcrossTheGap() = runTest {
+        val clip = WakeClip()
+        var resets = 0
+        var lastRead = -1L
+        val result = readWakeFrames(
+            clip = clip,
+            read = { frame, limit ->
+                if (currentTime == lastRead) 0 else {
+                    lastRead = currentTime
+                    frame.fill(if (currentTime < 500) 1 else 2)
+                    limit
+                }
+            },
+            process = { _, _ ->
+                check(currentTime !in 260L..499L)
+                if (currentTime >= 500) hit.confidence else null
+            },
+            available = { true },
+            now = { currentTime },
+            mediaActive = { currentTime in 260L..499L },
+            resetDetector = { resets++ },
+        )
+        assertEquals(hit.confidence, checkNotNull(result), 0f)
+        assertEquals(1, resets)
+        val expected = ByteArray(2 * (1_280 + 1_600)) { if (it % 2 == 0) 2 else 0 }
+        assertArrayEquals(expected, clip.takePcm())
+    }
+
+    @Test
+    fun sustainedMediaStopsRecordingAndMediaDuringVerificationTailAbortsImmediately() = runTest {
+        for (inTail in listOf(false, true)) {
+            val clip = WakeClip()
+            var processed = false
+            val start = currentTime
+            val result = readWakeFrames(
+                clip = clip,
+                read = { _, _ -> if (inTail) 1 else 0 },
+                process = { _, _ -> processed = true; hit.confidence },
+                available = { true },
+                now = { currentTime },
+                mediaActive = { !inTail || processed },
+            )
+            assertNull(result)
+            if (inTail) assertEquals(start, currentTime)
+            else assertTrue(currentTime - start in 250L..350L)
+            assertCleared(clip)
+        }
+    }
+
+    @Test
     fun fullRingEndsAtPartialTriggerReadAndTailDoesNotEvictHistory() = runTest {
         val clip = WakeClip()
         val end = 2 * 48_000 + 37
