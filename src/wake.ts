@@ -1,5 +1,5 @@
 // Include the satellite's pre-roll upload and second-stage verification.
-// Phones submit immediately, including while idle.
+// Only verified listeners participate. A refusal never occupies a slot.
 const COLLECT_MS = 600;
 const COOLDOWN_MS = 2_000;
 const GRANT_MS = 5_000;
@@ -82,7 +82,7 @@ export class WakeArbiter {
   private closed = false;
 
   claim(device: string, kind: Kind, body: unknown, signal?: AbortSignal,
-    onFresh?: (source: string) => void): Promise<Decision> {
+    onFresh?: (source: string) => void, verify?: () => Promise<boolean>): Promise<Decision> {
     const entry = candidate(device, kind, body);
     if (!entry) return Promise.reject(new TypeError('Invalid wake claim'));
     const { id } = entry;
@@ -94,6 +94,20 @@ export class WakeArbiter {
     if (this.seen.size >= MAX_IDS) return Promise.reject(new RangeError('Wake claim capacity exhausted'));
     this.seen.add(id);
     onFresh?.(entry.device);
+    // Reserve the UUID before the asynchronous check to prevent duplicate
+    // work. Do not start a collection window or cooldown until it passes.
+    if (verify) {
+      const arrived = performance.now();
+      return verify().then(ok => ok && arrived >= this.cooldownUntil
+        ? this.collect(entry, signal) : lost);
+    }
+    return this.collect(entry, signal);
+  }
+
+  private collect(entry: Candidate, signal?: AbortSignal): Promise<Decision> {
+    const { id, kind } = entry;
+    const lost = { id, won: false };
+    if (this.closed) return Promise.resolve(lost);
 
     const now = performance.now();
     // An incoming request can run before an overdue timer in the event loop.

@@ -4,18 +4,21 @@ import type { IncomingMessage, RequestListener } from 'node:http';
 
 import { DeviceRegistry } from './devices.ts';
 import type { Logger } from './log.ts';
+import { PhoneVerification } from './verify-phone.ts';
 import { WakeClips } from './wake-clips.ts';
 import { WakeArbiter } from './wake.ts';
 
 export const ROUTE_HEADER = 'x-mentat-route';
 
 export class PhoneHub {
+  readonly verification: PhoneVerification;
   readonly devices: DeviceRegistry;
   readonly clips = new WakeClips();
   readonly arbiter = new WakeArbiter();
   readonly #worker: Buffer;
 
-  constructor(config: unknown, workerToken: string, logger: Logger) {
+  constructor(config: unknown, workerToken: string, logger: Logger, verifierSocket = '') {
+    this.verification = new PhoneVerification(verifierSocket);
     this.devices = new DeviceRegistry(config, logger);
     if (!/^[0-9a-f]{64}$/.test(workerToken) || this.devices.authenticate('Bearer ' + workerToken)) {
       throw new Error('Expected a separate voice worker credential');
@@ -30,6 +33,7 @@ export class PhoneHub {
   }
 
   close(): void {
+    this.verification.close();
     this.clips.close();
     this.arbiter.close();
     this.devices.close();
@@ -42,7 +46,7 @@ export function loadPhones(env: NodeJS.ProcessEnv, logger: Logger): PhoneHub | u
   if (config === undefined && worker === undefined) return undefined;
   try {
     if (!config || !worker) throw new Error();
-    return new PhoneHub(JSON.parse(readFileSync(config, 'utf8')), readFileSync(worker, 'utf8').trim(), logger);
+    return new PhoneHub(JSON.parse(readFileSync(config, 'utf8')), readFileSync(worker, 'utf8').trim(), logger, env.MENTAT_VERIFY_SOCKET);
   } catch {
     // JSON.parse can quote credentials in its error.
     throw new Error('Invalid or missing device registry or worker credential');
@@ -52,7 +56,7 @@ export function loadPhones(env: NodeJS.ProcessEnv, logger: Logger): PhoneHub | u
 // Expose only this listener to phones. The general handler also serves
 // trusted local chat, worker and MCP clients that never present a phone key.
 const phonePaths = new Set([
-  'POST /v1/wake/claim', 'POST /v1/wake/clip', 'POST /v1/voice/token',
+  'POST /v1/wake/verify', 'POST /v1/voice/token',
   'GET /v1/phone/commands', 'POST /v1/phone/results',
 ]);
 

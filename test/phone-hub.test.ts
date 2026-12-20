@@ -1,10 +1,15 @@
+import { checkWake } from '../src/verify-phone.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer as socketServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { expect, it, vi } from 'vitest';
+import { expect, it, vi, onTestFinished } from 'vitest';
 import * as voiceHistory from '../src/voice-history.ts';
 
 import { buildOptions, ClaudeCode } from '../src/claudecode.ts';
@@ -22,6 +27,33 @@ const devices = [
 ];
 const worker = '4'.repeat(64);
 const auth = (digit: string) => ({ authorization: 'Bearer ' + digit.repeat(64) });
+
+const pcm16le = Buffer.concat([Buffer.alloc(96_000, 17), Buffer.alloc(3200, 22)]).toString('base64');
+
+async function fixture(answer = '1') {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-'));
+  const path = join(dir, 'wake');
+  const received: Buffer[] = [];
+  const server = socketServer(socket => {
+    let data = Buffer.alloc(0);
+    socket.on('error', () => socket.destroy());
+    socket.on('data', (chunk: Buffer) => {
+      data = Buffer.concat([data, chunk]);
+      if (data.length >= 4 && data.length === data.readUInt32BE() + 4) {
+        received.push(data.subarray(4));
+        socket.end(answer);
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(path, resolve));
+  const hub = new PhoneHub(devices, worker, nullLogger, path);
+  onTestFinished(() => {
+    hub.close();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { hub, received };
+}
 
 it('checks both SDK permission paths during a limited phone turn', async () => {
   const options = buildOptions({
@@ -52,7 +84,7 @@ it('requires a complete configuration with a separate worker key', () => {
 });
 
 it('selects one listener, binds a single call and routes its tools only to the winning installation', async () => {
-  const hub = new PhoneHub(devices, worker, nullLogger);
+  const { hub } = await fixture();
   const optionsSeen: Options[] = [];
   const backend = new ClaudeCode({
     bin: '/unused', policy: turnPolicy(nullLogger), logger: nullLogger, devices: hub.devices,
@@ -92,9 +124,9 @@ it('selects one listener, binds a single call and routes its tools only to the w
     const ha = { ...one, id: randomUUID(), satellite: 'assist_satellite.den' };
     expect((await post('voice/token', {})).status).toBe(403);
     expect((await post('voice/token', {}, auth('3'))).status).toBe(403);
-    expect((await post('wake/claim', ha, auth('1'))).status).toBe(400);
+    expect((await post('wake/claim', ha, auth('1'))).status).toBe(403);
     const results = await Promise.all([one, two, ha].map(async (claim, index) =>
-      (await post('wake/claim', claim, auth(String(index + 1)))).json()));
+      (await post(index === 2 ? 'wake/claim' : 'wake/verify', index === 2 ? claim : { ...claim, pcm16le }, auth(String(index + 1)))).json()));
     expect(results).toEqual([{ id: one.id, won: false }, { id: two.id, won: true }, { id: ha.id, won: false }]);
     const grant = (digit: string) => post('voice/token', { owner: 'josh' }, { ...auth(digit), 'x-mentat-wake': two.id });
     expect((await grant('1')).status).toBe(403);
@@ -167,11 +199,11 @@ it('keeps trusted endpoints off the phone listener even for valid phones', async
     if (!address || typeof address === 'string') throw new Error('missing loopback address');
     const request = async (path: string, digit = '2', method = 'POST') =>
       (await fetch('http://127.0.0.1:' + String(address.port) + path, { method, headers: auth(digit) })).status;
-    for (const path of ['/mcp', '/v1/conversation', '/v1/voice/identity', '/v1/prepare', '/v1/voice/token?test']) {
+    for (const path of ['/mcp', '/v1/conversation', '/v1/voice/identity', '/v1/prepare', '/v1/voice/token?test', '/v1/wake/claim', '/v1/wake/clip']) {
       expect(await request(path)).toBe(404);
     }
     expect(await request('/v1/phone/commands', '1', 'GET')).toBe(204);
-    for (const path of ['/v1/phone/results', '/v1/voice/token', '/v1/wake/claim']) {
+    for (const path of ['/v1/phone/results', '/v1/voice/token', '/v1/wake/verify']) {
       expect(await request(path)).toBe(204);
       for (const digit of ['3', '4', '0']) expect(await request(path, digit)).toBe(403);
     }
@@ -183,7 +215,7 @@ it('keeps trusted endpoints off the phone listener even for valid phones', async
 });
 
 it('binds one short diagnostic clip per fresh winner and loser without consuming a voice grant', async () => {
-  const hub = new PhoneHub(devices, worker, nullLogger);
+  const { hub, received } = await fixture();
   const backend = new ClaudeCode({ bin: '/unused', logger: nullLogger, policy: turnPolicy(nullLogger) });
   const handler = createHandler(backend, new SessionTracker(), nullLogger, undefined, undefined, hub);
   const local = createServer(handler);
@@ -200,10 +232,10 @@ it('binds one short diagnostic clip per fresh winner and loser without consuming
     const ha = await listen(local);
     const mobile = await listen(phone);
     const claim = async (digit: string, id: string, quality: number) => {
-      const response = await fetch((digit === '3' ? ha : mobile) + 'claim', {
+      const response = await fetch((digit === '3' ? ha + 'claim' : mobile + 'verify'), {
         method: 'POST', headers: auth(digit),
         body: JSON.stringify({ id, quality, confidence: 1, active: false, headset: false,
-          ...(digit === '3' && { satellite: 'assist_satellite.den' }) }),
+          ...(digit === '3' ? { satellite: 'assist_satellite.den' } : { pcm16le }) }),
       });
       return { decision: await response.json(), clip: response.headers.get('x-mentat-wake-clip') };
     };
@@ -214,26 +246,27 @@ it('binds one short diagnostic clip per fresh winner and loser without consuming
       })).status;
     const mine = randomUUID(), other = randomUUID(), speaker = randomUUID();
     expect(await Promise.all([claim('1', mine, 96), claim('2', other, 84), claim('3', speaker, 80)])).toEqual([
-      { decision: { id: mine, won: true }, clip: mine },
+      { decision: { id: mine, won: true }, clip: null },
       { decision: { id: other, won: false }, clip: null },
       { decision: { id: speaker, won: false }, clip: speaker },
     ]);
-    expect(await upload('2', mine)).toBe(403);
-    expect(await upload('2', other)).toBe(403);
-    expect(await upload('1', speaker)).toBe(403);
-    expect(await upload('1', mine, 96000)).toBe(204);
+    expect(await upload('2', mine)).toBe(404);
+    expect(await upload('2', other)).toBe(404);
+    expect(await upload('1', speaker)).toBe(404);
+    expect(await upload('1', mine, 96000)).toBe(404);
     expect(await upload('3', speaker, 16000)).toBe(204);
     expect(hub.arbiter.consume('one', mine)).toBe(true);
-    expect(await upload('1', mine)).toBe(403);
+    expect(await upload('1', mine)).toBe(404);
     expect((await claim('1', mine, 96)).clip).toBeNull();
-    expect(await upload('1', mine)).toBe(403);
+    expect(await upload('1', mine)).toBe(404);
     for (const [size, type] of [[3, undefined], [96002, undefined], [4, 'text/plain']] as const) {
       const id = randomUUID();
-      expect((await claim('1', id, 65)).clip).toBe(id);
-      expect(await upload('1', id, size, type)).toBe(400);
+      expect((await claim('3', id, 65)).clip).toBe(id);
+      expect(await upload('3', id, size, type)).toBe(400);
     }
     const clips = recorded.mock.calls.map(([entry]) => entry).filter(entry => entry.event === 'wake.clip');
     expect(clips).toHaveLength(2);
+    expect(received.map(b => b.toString('base64'))).toEqual([pcm16le, pcm16le]);
     expect(clips[0]).toMatchObject({ claim: mine, session: 'wake-' + mine, device: 'one', outcome: 'won',
       metrics: { samples: 48000, duration_ms: 3000 } });
     expect(clips[1]).toMatchObject({ claim: speaker, device: 'assist_satellite.den', outcome: 'lost' });
@@ -246,5 +279,81 @@ it('binds one short diagnostic clip per fresh winner and loser without consuming
     for (const server of [local, phone]) { server.closeAllConnections(); server.close(); }
     hub.close();
     await backend.close();
+  }
+});
+
+it('rejects a louder phone before election without losing the satellite or storing the tail', async () => {
+  const { hub, received } = await fixture('0');
+  const device = hub.devices.authenticate(auth('1').authorization);
+  if (!device) throw new Error('no device');
+  const recorded = vi.spyOn(voiceHistory, 'history').mockImplementation(() => undefined);
+  vi.stubEnv('MENTAT_HISTORY_SOCKET', '/test-only');
+  const { signal } = new AbortController();
+  const meta = { confidence: 1, active: false, headset: false };
+  const input = { ...meta, id: randomUUID(), quality: 99, pcm16le };
+  const speaker = { ...meta, id: randomUUID(), quality: 20, satellite: 'assist_satellite.den' };
+  try {
+    const decision = hub.verification.claim(hub.arbiter, device, input, signal);
+    const replay = hub.verification.claim(hub.arbiter, device, input, signal);
+    const satellite = hub.arbiter.claim('ha', 'satellite', speaker);
+    expect(await Promise.all([decision, replay, satellite])).toEqual([
+      { id: input.id, won: false }, { id: input.id, won: false }, { id: speaker.id, won: true },
+    ]);
+    expect(received).toHaveLength(1);
+    expect(hub.arbiter.consume(device.id, input.id)).toBe(false);
+    expect(recorded.mock.calls.map(([r]) => [r.event, r.outcome])).toEqual([
+      ['wake.verification', 'rejected'], ['wake.result', 'lost'], ['wake.clip', 'lost'],
+    ]);
+    expect(recorded.mock.calls[2]?.[0].pcm16le).toHaveLength(96000);
+  } finally {
+    vi.unstubAllEnvs();
+    recorded.mockRestore();
+  }
+});
+
+it('refuses missing, oversized, odd or invalid verification audio before opening the socket', async () => {
+  const { hub, received } = await fixture();
+  const device = hub.devices.authenticate(auth('1').authorization);
+  if (!device) throw new Error('no device');
+  const meta = { confidence: 1, active: false, headset: false, id: randomUUID() };
+  for (const pcm of [undefined, 'wrong', pcm16le + '\n',
+    ...[3200, 3203, 99202].map(n => Buffer.alloc(n).toString('base64'))]) {
+    await expect(hub.verification.claim(hub.arbiter, device, { ...meta, pcm16le: pcm },
+      new AbortController().signal)).rejects.toThrow();
+  }
+  expect(received).toHaveLength(0);
+});
+
+it.each(['', '10', '1\n'])('requires a single explicit positive byte, refusing %j', async answer => {
+  const { hub } = await fixture(answer);
+  const device = hub.devices.authenticate(auth('1').authorization);
+  if (!device) throw new Error('no device');
+  const input = { confidence: 1, active: false, headset: false, id: randomUUID(), pcm16le };
+  const decision = await hub.verification.claim(hub.arbiter, device, input, new AbortController().signal);
+  expect(decision.won).toBe(false);
+  expect(hub.arbiter.consume(device.id, input.id)).toBe(false);
+});
+
+it('fails closed on missing, cancelled or stalled verification', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-stall-'));
+  const path = join(dir, 'socket');
+  const server = socketServer(socket => {
+    socket.on('error', () => socket.destroy());
+    socket.resume();
+  });
+  try {
+    const { signal } = new AbortController();
+    const pcm = Buffer.alloc(99200);
+    expect(await checkWake('', pcm, signal)).toBe('unavailable');
+    expect(await checkWake(path, pcm, signal)).toBe('unavailable');
+    await new Promise<void>(resolve => server.listen(path, resolve));
+    const controller = new AbortController();
+    const pending = checkWake(path, pcm, controller.signal);
+    controller.abort();
+    expect(await pending).toBe('unavailable');
+    expect(await checkWake(path, pcm, signal)).toBe('unavailable');
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

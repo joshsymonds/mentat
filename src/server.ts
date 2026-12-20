@@ -112,13 +112,26 @@ export function createHandler(
 ): RequestListener {
   return (req, res) => {
     const device = hub?.devices.authenticate(req.headers.authorization);
+    if (req.method === 'POST' && req.url === '/v1/wake/verify') {
+      if (!hub || device?.kind !== 'phone') { fail(res, 403, 'registered phone required'); return; }
+      const controller = new AbortController();
+      res.once('close', () => { controller.abort(); });
+      void readJsonBody(req, res, 140_000).then(async body => {
+        if (body === undefined || res.destroyed) return;
+        const result = await hub.verification.claim(hub.arbiter, device, body, controller.signal);
+        if (!controller.signal.aborted) sendJson(res, result);
+      }).catch((error: unknown) => {
+        if (!res.destroyed) fail(res, error instanceof RangeError ? 503 : 400, 'wake unavailable');
+      });
+      return;
+    }
     if (req.method === 'POST' && req.url === '/v1/wake/clip') {
-      if (!hub || !device) { fail(res, 403, 'registered device required'); return; }
+      if (!hub || device?.kind !== 'satellite') { fail(res, 403, 'registered device required'); return; }
       void hub.clips.upload(device, req, res).catch(() => res.destroy());
       return;
     }
     if (req.method === 'POST' && req.url === '/v1/wake/claim') {
-      if (!hub || !device) { fail(res, 403, 'registered device required'); return; }
+      if (!hub || device?.kind !== 'satellite') { fail(res, 403, 'registered device required'); return; }
       const controller = new AbortController();
       res.once('close', () => { controller.abort(); });
       void readJsonBody(req, res, 1024).then(async body => {
@@ -132,7 +145,7 @@ export function createHandler(
           }
           sendJson(res, result);
         }
-        if (source && device.owner !== 'justin' && process.env.MENTAT_HISTORY_SOCKET) {
+        if (source && process.env.MENTAT_HISTORY_SOCKET) {
           const fields = z.object({
             confidence: z.number(), quality: z.number().optional(),
             active: z.boolean(), headset: z.boolean(),
