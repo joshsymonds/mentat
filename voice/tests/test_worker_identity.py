@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 import tempfile
@@ -243,6 +244,7 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(payload["voice_input"], {"id": "turn", "question": question})
                     self.assertEqual(payload["meta"], {
                         "surface": "voice", "user": owner, "voice_mode": "normal", "voice_language": "en",
+                        "turn_id": "turn",
                     })
                     rules, recent = payload["text"].split("Recent conversation:\n")
                     self.assertIn(f"If {name} corrects", rules)
@@ -285,6 +287,7 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(ids)), 2)
         for turn_id, question, post in zip(ids, (first, second), self.post.call_args_list[1:], strict=True):
             self.assertRegex(turn_id, r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")
+            self.assertEqual(post.kwargs["json"]["meta"]["turn_id"], turn_id)
             self.assertEqual(post.kwargs["json"]["voice_input"], {"id": turn_id, "question": question})
             self.assertNotIn(question, str(logs.output))
         envelope = self.post.call_args.kwargs["json"]["text"]
@@ -292,13 +295,51 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(first, envelope)
         self.assertTrue(envelope.endswith("Question:\n" + second))
 
+    async def test_followups_do_not_replay_a_dispatched_turn_without_voice_input(self):
+        front = await self.start_call("josh", False)
+        self.addAsyncCleanup(front.aclose)
+        self.post.reset_mock()
+        posted = asyncio.Event()
+
+        @asynccontextmanager
+        async def pending_post(*args, **kwargs):
+            posted.set()
+            await asyncio.Event().wait()
+            yield
+
+        self.post.side_effect = pending_post
+        chat = SimpleNamespace(items=[])
+        # Repeating the same follow-up deliberately must still start a new turn.
+        questions = ["Switch to Apple TV.", "Louder.", "Louder."]
+        with patch.object(worker, "write_turn_marker") as marker:
+            for words in questions:
+                posted.clear()
+                await front.on_user_turn_completed(chat, SimpleNamespace(text_content=words))
+                await asyncio.wait_for(posted.wait(), 1)
+
+        payloads = [post.kwargs["json"] for post in self.post.call_args_list]
+        self.assertNotIn("voice_input", payloads[0])
+        ids = [call.args[1] for call in marker.call_args_list]
+        self.assertEqual(len(set(ids)), len(questions))
+        for words, payload in zip(questions, payloads, strict=True):
+            self.assertTrue(payload["text"].endswith("Question:\n" + words))
+        self.assertEqual([payload["meta"]["turn_id"] for payload in payloads], ids)
+        self.assertEqual(payloads[1]["voice_input"], {"id": ids[1], "question": questions[1]})
+
     async def post_turn(self, front, question):
         self.post.side_effect = [DaemonResponse(TURN)]
         stream = front._backend_text(question, "turn", SimpleNamespace(items=[]))
         self.assertEqual([part async for part in stream], ["Test reply."])
         payload = self.post.call_args.kwargs["json"]
         self.assertIn("Question:\n" + question, payload["text"])
+        self.assertEqual(payload["meta"]["turn_id"], "turn")
         return payload
+
+    async def test_switch_to_apple_tv_keeps_turn_id_without_optional_question(self):
+        front = await self.start_call("justin", False)
+        payload = await self.post_turn(front, "Switch to Apple TV.")
+        self.assertNotIn("voice_input", payload)
+        self.assertTrue(payload["text"].endswith("Question:\nSwitch to Apple TV."))
 
     async def test_voice_input_skips_unsafe_questions_without_rewriting_text(self):
         front = await self.start_call("justin", False)
@@ -400,6 +441,7 @@ class WorkerIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(payload), {"session_id", "text", "meta", "effort"})
         self.assertEqual(payload["session_id"], "voice-android-fixture")
         self.assertEqual(payload["meta"]["user"], "josh")
+        self.assertEqual(payload["meta"]["turn_id"], "turn")
 
     def test_owner_changes_only_fixed_instructions(self):
         card = owner_instructions("Speak to Josh.", "justin")
