@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 internal fun defaultBackoffMillis(attempt: Int): Long =
     (1_000L shl attempt.coerceAtMost(6)).coerceAtMost(60_000L)
@@ -75,15 +76,18 @@ class HttpCommandStream internal constructor(
                 lines.forEach { line ->
                     currentCoroutineContext().ensureActive()
                     if (closed) return
-                    val command = try {
-                        PhoneCommand.parse(line)
-                    } catch (_: Exception) {
-                        return@forEach
+                    val json = runCatching { JSONObject(line) }.getOrNull() ?: return@forEach
+                    val command = runCatching { PhoneCommand.parse(json) }.getOrNull()
+                    val result = when {
+                        command == PhoneCommand.Ping -> return@forEach
+                        command != null -> handler(command)
+                        json.opt("kind") == "manage_timer" -> {
+                            val id = json.opt("id") as? String ?: return@forEach
+                            if (id.isBlank() || id.length > 128) return@forEach
+                            PhoneResult(id, "error", """{"error":"invalid timer request","timers":[]}""")
+                        }
+                        else -> return@forEach
                     }
-                    if (command == PhoneCommand.Ping) {
-                        return@forEach
-                    }
-                    val result = handler(command)
                     currentCoroutineContext().ensureActive()
                     if (closed) return
                     postResult(result)

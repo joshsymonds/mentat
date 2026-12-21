@@ -86,7 +86,7 @@ class CommandStreamTest {
         val commandRequests = AtomicInteger()
         val beforeSeen = AtomicReference<String?>()
         val results = ConcurrentLinkedQueue<String>()
-        val threeResults = CountDownLatch(3)
+        val allResults = CountDownLatch(4)
         val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
         server.createContext("/v1/phone/commands") { exchange ->
             val request = commandRequests.incrementAndGet()
@@ -95,6 +95,7 @@ class CommandStreamTest {
             exchange.responseBody.bufferedWriter().use { writer ->
                 if (request == 1) {
                     writer.appendLine("{\"id\":\"c\",\"kind\":\"conversations\",\"limit\":20,\"expires_at\":\"2026-09-10T00:00:00Z\"}")
+                    writer.appendLine("""{"id":"bad","kind":"manage_timer","operation":"cancel","timerId":null,"expires_at":"2026-09-10T00:00:00Z"}""")
                     writer.appendLine("{\"id\":\"m\",\"kind\":\"messages\",\"conversation\":\"sms:42\",\"limit\":50,\"before\":\"123:sms:s1\",\"expires_at\":\"2026-09-10T00:00:00Z\"}")
                     writer.appendLine("{\"id\":\"s\",\"kind\":\"search\",\"query\":\"hello\",\"limit\":30,\"expires_at\":\"2026-09-10T00:00:00Z\"}")
                 } else {
@@ -107,7 +108,7 @@ class CommandStreamTest {
             results.add(exchange.requestBody.bufferedReader().use { it.readText() })
             exchange.sendResponseHeaders(204, -1)
             exchange.close()
-            threeResults.countDown()
+            allResults.countDown()
         }
         server.start()
 
@@ -146,9 +147,10 @@ class CommandStreamTest {
 
         try {
             withTimeout(5_000) { while (commandRequests.get() < 1) delay(10) }
-            assertTrue("requests=${commandRequests.get()}, results=${results.size}", threeResults.await(5, TimeUnit.SECONDS))
+            assertTrue("requests=${commandRequests.get()}, results=${results.size}", allResults.await(5, TimeUnit.SECONDS))
             assertEquals("123:sms:s1", beforeSeen.get())
             val byId = results.associateBy { JSONObject(it).getString("id") }
+            assertEquals("error", JSONObject(requireNotNull(byId["bad"])).getString("status"))
             assertEquals(
                 JSONObject().put("conversations", org.json.JSONArray()).toString(),
                 JSONObject(requireNotNull(byId["c"])).getJSONObject("payload").toString(),

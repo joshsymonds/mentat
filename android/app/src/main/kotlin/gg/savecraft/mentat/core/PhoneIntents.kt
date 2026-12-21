@@ -36,6 +36,7 @@ object PhoneIntents {
         }
 
         is PhoneCommand.Open -> Intent(Intent.ACTION_VIEW, Uri.parse(command.uri))
+        is PhoneCommand.ManageTimer,
         is PhoneCommand.Conversations,
         is PhoneCommand.Messages,
         is PhoneCommand.Search,
