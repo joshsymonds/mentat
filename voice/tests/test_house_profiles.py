@@ -160,8 +160,8 @@ class HouseProfiles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profiles.render(template, style, profiles.phone())
 
-    def test_phone_instructions_match_278176c_outside_style(self):
-        # SHA-256 of git show 278176cbe0191547c2c6e8a34bd545e6f47d804d:<path>,
+    def test_reviewed_instructions_match_outside_spoken_style(self):
+        # Phone persona and card from 278176c,
         # split at the voice-card separator and stripped. Remove only the spans
         # below (inclusive), keeping all adjacent whitespace and policy text.
         front, card = profiles.load_persona()
@@ -174,8 +174,8 @@ class HouseProfiles(unittest.TestCase):
             # Same card span in the actual framing, rules and history from request.py.
             (request.consult_envelope(card, "summary", [("user", "prior")], "ask"),
              style + "\n", "f40bfc85b429759f0923336c8e20d2cc5a0a71a029e7a1f5d13d430b3ed0fa59"),
-            # Keep it short and speakable ... the way you'd say them.
-            (daemon_prompt(), style, "371d74cb9ce1b1640ea0b3adee5cb973fe24056d83e77d4581e30acae9157dd5"),
+            # Daemon prompt from fa8919f includes selective recall and household tools.
+            (daemon_prompt(), style, "9c8ea1895ed93f6610955049056a30238dbcc2168ca5a114f1770304dc3d7d8d"),
         ):
             self.assertEqual(rendered.count(span), 1)
             rest = rendered.strip().replace(span, "")
