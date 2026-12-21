@@ -30,6 +30,19 @@ should answer. Only a winner starts an ordinary Mentat voice session. Speech
 recognition, conversation and synthesis then use the configured upstream
 services.
 
+## Timers on this phone
+
+After enrollment, open **Settings → This phone and Hey Google → Timers**.
+To let Mentat start and update timers, tap **Open Alarms & reminders**
+and allow Mentat in Android. You can leave access off. Returning to Mentat
+refreshes the status without retrying a request. If the shortcut is
+unavailable, find **Alarms & reminders** under **Special app access** in
+Android Settings. Raise the phone's alarm volume if it is muted.
+
+Unlock the phone before managing timers. If more than one matches, ask
+for the timers and choose one by its label or time remaining. Listing
+and cancelling timers work without exact alarm access or audible volume.
+
 ## Assistant and recovery
 
 Android binds the selected voice interaction service. A system assist

@@ -1,10 +1,12 @@
 package gg.savecraft.mentat
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
@@ -24,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import gg.savecraft.mentat.session.AppSettings
 import gg.savecraft.mentat.session.PhoneCommandService
 import gg.savecraft.mentat.session.WakeListenerService
@@ -43,6 +47,8 @@ import gg.savecraft.mentat.session.WakeRecovery
 class DeviceSetupActivity : ComponentActivity() {
     private var selected by mutableStateOf(false)
     private var enabled by mutableStateOf(false)
+    private var exactAlarmsAllowed by mutableStateOf(false)
+    private var alarmMuted by mutableStateOf(false)
     private val assistantRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         selected = MentatAssistant.selected(this)
         if (selected) status = ""
@@ -68,9 +74,41 @@ class DeviceSetupActivity : ComponentActivity() {
         super.onResume()
         selected = MentatAssistant.selected(this)
         enabled = AppSettings(this).listeningEnabled
+        // Special access can change in either direction while Settings is open.
+        exactAlarmsAllowed = getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+        alarmMuted = getSystemService(AudioManager::class.java).getStreamVolume(AudioManager.STREAM_ALARM) == 0
         if (intent.action == WakeRecovery.RESUME) {
             intent.action = null
             if (enabled && !WakeListenerService.running.value) startListener()
+        }
+    }
+
+    @Composable
+    private fun TimerSettings() {
+        Text("Timers", style = MaterialTheme.typography.titleLarge)
+        Text("Unlock this phone to manage timers. If several match, ask for a list and choose one.")
+        if (exactAlarmsAllowed) {
+            Text("Alarms & reminders access is on.")
+        } else {
+            var showInstructions by remember { mutableStateOf(false) }
+            Text(
+                "To start or change timers, allow Mentat under Alarms & reminders so timers ring on time. " +
+                    "You can still list and cancel timers without access.",
+            )
+            Button(onClick = {
+                try {
+                    val uri = "package:$packageName".toUri()
+                    startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, uri))
+                } catch (_: RuntimeException) {
+                    showInstructions = true
+                }
+            }) { Text("Open Alarms & reminders") }
+            if (showInstructions) {
+                Text("Open Android Settings → Apps → Special app access → Alarms & reminders → Mentat.")
+            }
+        }
+        if (alarmMuted) {
+            Text("Alarm volume is muted. Raise it in Android sound settings to start or change timers.")
         }
     }
 
@@ -139,6 +177,7 @@ class DeviceSetupActivity : ComponentActivity() {
                                 },
                             ) { Text("Save device key") }
                         } else {
+                            TimerSettings()
                             Text("Digital assistant", style = MaterialTheme.typography.titleLarge)
                             if (selected) {
                                 Text("Mentat is your Android assistant.")

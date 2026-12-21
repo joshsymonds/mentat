@@ -11,6 +11,7 @@ import java.io.File
 import java.time.Duration
 import java.time.Instant
 import javax.xml.parsers.DocumentBuilderFactory
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,13 +47,24 @@ class TimerReceiverTest {
         val timers = localTimers(app)
         val deadline = Instant.now().plusSeconds(120)
         val start = PhoneCommand.ManageTimer("a", deadline, "start", label = "Tea", seconds = 20)
+        fun checkFailure(error: String) {
+            val result = timers.execute(start).toJson()
+            assertEquals("a", result.getString("id"))
+            assertEquals("error", result.getString("status"))
+            assertFalse(result.has("payload"))
+            val detail = JSONObject(result.getString("detail"))
+            assertEquals("start", detail.getString("operation"))
+            assertEquals(error, detail.getString("error"))
+            assertEquals(0, detail.getJSONArray("timers").length())
+            assertTrue(manager.scheduledAlarms.isEmpty())
+            assertNull(shadowOf(app).nextStartedActivity)
+        }
         ShadowAlarmManager.setCanScheduleExactAlarms(false)
-        assertTrue(timers.execute(start).detail.contains("permission"))
-        assertTrue(manager.scheduledAlarms.isEmpty())
+        checkFailure("exact alarm permission required")
         ShadowAlarmManager.setCanScheduleExactAlarms(true)
         audio.setStreamVolume(AudioManager.STREAM_ALARM, 0, 0)
-        assertTrue(timers.execute(start).detail.contains("volume"))
-        assertTrue(manager.scheduledAlarms.isEmpty())
+        checkFailure("alarm volume is muted")
+        assertEquals(0, audio.getStreamVolume(AudioManager.STREAM_ALARM))
         audio.setStreamVolume(AudioManager.STREAM_ALARM, 4, 0)
         val expected = SystemClock.elapsedRealtime() + 20000
         val result = timers.execute(start)

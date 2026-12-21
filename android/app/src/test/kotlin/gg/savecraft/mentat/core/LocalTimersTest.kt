@@ -67,10 +67,17 @@ class LocalTimersTest {
         val tea = ""","seconds":30,"label":"tea""""
         val id = run("start", tea).getJSONArray("timers").getJSONObject(0).getString("id")
         val old = scheduled.keys.single()
-        run("start", tea)
+        val second = run("start", tea).getJSONArray("timers").getJSONObject(0).getString("id")
         val error = run("cancel", ""","label":"Tea"""", "error")
+        assertEquals("cancel", error.getString("operation"))
         assertEquals("ambiguous", error.getString("error"))
-        assertEquals(2, error.getJSONArray("timers").length())
+        val choices = error.getJSONArray("timers")
+        assertEquals(2, choices.length())
+        assertEquals(setOf(id, second), (0..1).map { choices.getJSONObject(it).getString("id") }.toSet())
+        for (i in 0..1) {
+            assertEquals("tea", choices.getJSONObject(i).getString("label"))
+            assertEquals(30, choices.getJSONObject(i).getInt("remainingSeconds"))
+        }
         run("update", ""","seconds":20""", "error")
         run("cancel", ""","timerId":"missing"""", "error")
         assertEquals(2, scheduled.size)
