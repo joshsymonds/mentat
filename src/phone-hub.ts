@@ -66,7 +66,8 @@ export function phoneIngress(hub: PhoneHub, handler: RequestListener): RequestLi
       res.writeHead(404).end();
       return;
     }
-    if (hub.devices.authenticate(req.headers.authorization)?.kind !== 'phone') {
+    const device = hub.devices.authenticate(req.headers.authorization);
+    if (device?.kind !== 'phone' || (device.wakeOnly && req.url?.startsWith('/v1/phone/'))) {
       res.writeHead(403).end();
       return;
     }

@@ -7,6 +7,7 @@ import { PhoneBridge, type PhoneCommand, type PhoneOutcome } from './phone.ts';
 
 export interface Device {
   readonly id: string;
+  readonly wakeOnly?: boolean;
   readonly kind: 'phone' | 'satellite';
   readonly owner: 'josh' | 'justin' | 'household';
 }
@@ -22,7 +23,7 @@ const fields = {
   token: z.string().regex(secret),
 };
 const entrySchema = z.discriminatedUnion('kind', [
-  z.strictObject({ ...fields, kind: z.literal('phone'), owner: z.enum(['josh', 'justin']) }),
+  z.strictObject({ ...fields, kind: z.literal('phone'), wakeOnly: z.boolean().optional(), owner: z.enum(['josh', 'justin']) }),
   z.strictObject({ ...fields, kind: z.literal('satellite'), owner: z.literal('household') }),
 ]);
 
@@ -77,7 +78,8 @@ export class DeviceRegistry {
       const key = digest(token);
       if (ids.has(id) || this.#tokens.has(key)) throw new Error('duplicate device configuration');
       ids.add(id);
-      const device = Object.freeze({ id, kind, owner });
+      const wakeOnly = parsed.data.kind === 'phone' && parsed.data.wakeOnly;
+      const device = Object.freeze({ id, kind, owner, ...(wakeOnly && { wakeOnly }) });
       this.#tokens.set(key, device);
       if (kind === 'phone') this.#phones.set(id, { device, bridge: new DeviceBridge(logger) });
     }
@@ -98,7 +100,7 @@ export class DeviceRegistry {
   /** Only the immutable identity issued by this registry can authorize a binding. */
   bind(sessionId: string, device: Device, wake = false, driving = false, timeZone?: string): string {
     if (typeof sessionId !== 'string' || !voiceSession.test(sessionId) ||
-        this.#phones.get(device.id)?.device !== device) {
+        (device.wakeOnly && !wake) || this.#phones.get(device.id)?.device !== device) {
       throw new Error('invalid phone session');
     }
     const now = Date.now();

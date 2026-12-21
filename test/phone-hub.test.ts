@@ -23,6 +23,7 @@ import { createTokenIssuer } from '../src/voicetoken.ts';
 const devices = [
   { id: 'one', owner: 'josh', token: '1'.repeat(64), kind: 'phone' },
   { id: 'two', owner: 'justin', token: '2'.repeat(64), kind: 'phone' },
+  { id: 'desk', owner: 'josh', token: '5'.repeat(64), kind: 'phone', wakeOnly: true },
   { id: 'ha', owner: 'household', token: '3'.repeat(64), kind: 'satellite' },
 ];
 const worker = '4'.repeat(64);
@@ -122,6 +123,8 @@ it('selects one listener, binds a single call and routes its tools only to the w
     const one = { id: randomUUID(), confidence: 1, active: false, headset: false };
     const two = { ...one, id: randomUUID(), active: true, confidence: 0.95 };
     const ha = { ...one, id: randomUUID(), satellite: 'assist_satellite.den' };
+    expect((await post('voice/token', {}, auth('5'))).status).toBe(403);
+    expect((await post('voice/token', {}, { ...auth('5'), 'x-mentat-wake': randomUUID() })).status).toBe(403);
     expect((await post('voice/token', {})).status).toBe(403);
     expect((await post('voice/token', {}, auth('3'))).status).toBe(403);
     expect((await post('wake/claim', ha, auth('1'))).status).toBe(403);
@@ -203,6 +206,9 @@ it('keeps trusted endpoints off the phone listener even for valid phones', async
       expect(await request(path)).toBe(404);
     }
     expect(await request('/v1/phone/commands', '1', 'GET')).toBe(204);
+    expect(await request('/v1/phone/commands', '5', 'GET')).toBe(403);
+    expect(await request('/v1/phone/results', '5')).toBe(403);
+    expect(await request('/v1/wake/verify', '5')).toBe(204);
     for (const path of ['/v1/phone/results', '/v1/voice/token', '/v1/wake/verify']) {
       expect(await request(path)).toBe(204);
       for (const digit of ['3', '4', '0']) expect(await request(path, digit)).toBe(403);
