@@ -22,7 +22,6 @@ from homeassistant.components import conversation, http
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import chat_session, intent, network
 
-from . import playlists
 from .const import DOMAIN
 
 if TYPE_CHECKING:
@@ -219,9 +218,6 @@ async def _handle(
         return not _allowed(hass, user, result)
 
     context = Context(user_id=user.id)
-    if speech := await playlists.handle(hass, question, context, user):
-        return {"status": "handled", "speech": speech}
-
     with chat_session.async_get_chat_session(
         hass, f"mentat-phone-{call_id}", context=context
     ) as session:

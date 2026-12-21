@@ -55,6 +55,26 @@ afterEach(() => {
 });
 
 describe('PhoneBridge', () => {
+  it('keeps a managed timer id separate from the command result id', async () => {
+    const { bridge } = bridgeAt();
+    const phone = response();
+    bridge.attach(phone as unknown as ServerResponse);
+    try {
+      const pending = bridge.dispatch({
+        kind: 'manage_timer', operation: 'update', id: 'tea-id', deltaSeconds: -30,
+      });
+      const detail = '{"operation":"update","timers":[{"id":"tea-id","remainingSeconds":60}]}';
+      expect(bridge.complete({ id: 'command-id', status: 'ok', detail })).toBe(true);
+      await expect(pending).resolves.toEqual({ detail });
+      expect(JSON.parse(phone.chunks[0] ?? '')).toEqual({
+        id: 'command-id', kind: 'manage_timer', operation: 'update', timerId: 'tea-id',
+        deltaSeconds: -30, expires_at: '2026-09-09T12:00:15.000Z',
+      });
+    } finally {
+      bridge.close();
+    }
+  });
+
   it('rejects dispatch immediately while the phone is offline', async () => {
     const { bridge } = bridgeAt();
     await expect(bridge.dispatch({ kind: 'sms', to: 'Sarah', body: 'late' })).rejects.toThrow(

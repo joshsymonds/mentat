@@ -46,6 +46,34 @@ sealed class PhoneCommand {
         override val expiresAt: Instant,
     ) : PhoneCommand()
 
+    data class ManageTimer(
+        override val id: String,
+        override val expiresAt: Instant,
+        val operation: String,
+        val timerId: String? = null,
+        val label: String? = null,
+        val seconds: Int? = null,
+        val deltaSeconds: Int? = null,
+    ) : PhoneCommand() {
+        init {
+            require(id.length in 1..128 && id.isNotBlank())
+            require(timerId == null || timerId.matches(Regex("[A-Za-z0-9_-]{1,64}")))
+            require(label == null || (label.length in 1..64 && label.isNotBlank() && label.none { it.isISOControl() }))
+            require(seconds == null || seconds in 1..MAX_SECONDS)
+            require(deltaSeconds == null || (deltaSeconds != 0 && deltaSeconds in -MAX_SECONDS..MAX_SECONDS))
+            require(when (operation) {
+                "start" -> timerId == null && seconds != null && deltaSeconds == null
+                "list", "cancel" -> seconds == null && deltaSeconds == null
+                "update" -> (seconds != null) xor (deltaSeconds != null)
+                else -> false
+            })
+        }
+
+        companion object {
+            const val MAX_SECONDS = 86_400
+        }
+    }
+
     data class Open(
         override val id: String,
         val uri: String,
@@ -125,6 +153,23 @@ sealed class PhoneCommand {
                 label = optionalString(json, "label"),
                 expiresAt = requiredInstant(json),
             )
+
+            "manage_timer" -> {
+                // Never turn an invalid or misspelled selector into an untargeted cancellation.
+                val fields = setOf("kind", "id", "expires_at", "operation", "timerId", "label", "seconds", "deltaSeconds")
+                require(json.keys().asSequence().all { it in fields && !json.isNull(it) })
+                ManageTimer(
+                    id = requiredString(json, "id"),
+                    expiresAt = requiredInstant(json),
+                    operation = requiredString(json, "operation"),
+                    timerId = optionalString(json, "timerId"),
+                    label = optionalString(json, "label")?.trim(),
+                    seconds = if (json.has("seconds")) requiredInt(json, "seconds", 1, ManageTimer.MAX_SECONDS) else null,
+                    deltaSeconds = if (json.has("deltaSeconds")) {
+                        requiredInt(json, "deltaSeconds", -ManageTimer.MAX_SECONDS, ManageTimer.MAX_SECONDS)
+                    } else null,
+                )
+            }
 
             "open" -> Open(
                 id = requiredString(json, "id"),

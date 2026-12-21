@@ -13,6 +13,14 @@ export type PhoneCommand =
   | { kind: 'dial'; number: string }
   | { kind: 'alarm'; hour: number; minute: number; label?: string }
   | { kind: 'timer'; seconds: number; label?: string }
+  | {
+      kind: 'manage_timer';
+      operation: 'start' | 'list' | 'update' | 'cancel';
+      id?: string;
+      label?: string;
+      seconds?: number;
+      deltaSeconds?: number;
+    }
   | { kind: 'location' };
 
 export interface PhoneLocationPayload {
@@ -106,7 +114,10 @@ export class PhoneBridge {
 
     const id = this.uuid();
     const expiresAt = new Date(this.now().getTime() + this.timeoutMs).toISOString();
-    const wireCommand = { id, ...command, expires_at: expiresAt };
+    // The envelope id always identifies this request, even when targeting a timer.
+    const wireCommand = command.kind === 'manage_timer'
+      ? { ...command, timerId: command.id, id, expires_at: expiresAt }
+      : { id, ...command, expires_at: expiresAt };
     return new Promise<PhoneOutcome>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);

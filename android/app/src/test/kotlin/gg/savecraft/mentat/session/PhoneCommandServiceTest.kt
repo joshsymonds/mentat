@@ -184,6 +184,7 @@ class PhoneCommandServiceTest {
             PhoneCommand.Navigate("nav", "test", "test", "place", 0.0, 0.0, deadline),
             PhoneCommand.Dial("dial", "+15550100", deadline),
             PhoneCommand.Timer("timer", 3, null, deadline),
+            PhoneCommand.ManageTimer("local", deadline, "list"),
             PhoneCommand.Alarm("alarm", 1, 30, null, deadline),
             PhoneCommand.Location("loc", deadline),
             PhoneCommand.Conversations("conversations", 1, deadline),
@@ -216,6 +217,10 @@ class PhoneCommandServiceTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals("ok", legacy.result?.status)
         assertFalse(legacy.closed)
+        assertEquals(
+            PhoneResult("local", "error", "enrollment required"),
+            runBlocking { legacy.handle(PhoneCommand.ManageTimer("local", Instant.MAX, "list")) },
+        )
 
         val registered = FakeCommandStream()
         FakePhoneCommandService.stream = registered
@@ -229,6 +234,14 @@ class PhoneCommandServiceTest {
         assertEquals(1, launcher.launchedUris.size)
         service.onDestroy()
         assertTrue(registered.closed)
+    }
+
+    @Test
+    fun productionExecutorManagesLocalTimersWithoutAnOverlay() = runBlocking {
+        val service = Robolectric.buildService(ProductionPhoneCommandService::class.java).create().get()
+        val result = service.productionExecutor().execute(PhoneCommand.ManageTimer("list", Instant.MAX, "list"))
+        assertEquals("ok", result.status)
+        assertEquals(0, org.json.JSONObject(result.detail).getJSONArray("timers").length())
     }
 
     @Test

@@ -48,6 +48,7 @@ class CommandExecutor(
     private val messageStore: MessageStore,
     private val clock: Clock = SystemClock,
     private val phoneLocation: PhoneLocation? = null,
+    private val timers: LocalTimers? = null,
 ) {
     suspend fun execute(command: PhoneCommand): PhoneResult {
         return when (command) {
@@ -56,6 +57,8 @@ class CommandExecutor(
             is PhoneCommand.Alarm,
             is PhoneCommand.Timer,
             is PhoneCommand.Open -> executeIntent(command)
+            is PhoneCommand.ManageTimer -> timers?.execute(command)
+                ?: PhoneResult(command.id, "error", "local timers unavailable")
             is PhoneCommand.Sms -> executeSms(command)
             is PhoneCommand.Location -> executeLocation(command)
             is PhoneCommand.Conversations -> executeConversations(command)

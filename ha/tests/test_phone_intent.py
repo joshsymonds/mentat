@@ -59,7 +59,7 @@ INTENT = NS(
 FAKES = {
     "aiohttp": NS(web=WEB),
     "homeassistant": NS(),
-    "homeassistant.auth.permissions.const": NS(POLICY_CONTROL="control"),
+    "homeassistant.auth.permissions.const": NS(POLICY_CONTROL="control", POLICY_READ="read"),
     "homeassistant.config_entries": NS(ConfigEntry=object),
     "homeassistant.const": NS(Platform=NS(CONVERSATION="conversation")),
     "homeassistant.core": NS(HomeAssistant=object, Context=NS),
@@ -79,6 +79,7 @@ COMPONENTS = str(Path(__file__).resolve().parents[1] / "custom_components")
 with patch.dict(sys.modules, FAKES), patch.object(sys, "path", [COMPONENTS, *sys.path]):
     import mentat
     from mentat import phone_intent as phone
+    from mentat import entertainment
 
 CALL_ID = "0123456789abcdef" * 2
 BODY = {"question": "turn on the kitchen lights", "conversation_id": CALL_ID}
@@ -148,13 +149,16 @@ class PhoneIntentTest(unittest.IsolatedAsyncioTestCase):
         return phone._allowed(self.hass, self.user, result)
 
     async def test_setup_and_unloaded_entry(self):
-        loader = NS(async_import_module=AsyncMock(return_value=phone))
+        modules = {"mentat.phone_intent": phone, "mentat.entertainment": entertainment}
+        loader = NS(async_import_module=AsyncMock(side_effect=lambda hass, name: modules[name]))
         with patch.dict(sys.modules, {"homeassistant.helpers.importlib": loader}):
             self.assertTrue(await mentat.async_setup(self.hass, {}))
-        self.hass.http.register_view.assert_called_once()
-        view = self.hass.http.register_view.call_args.args[0]
-        self.assertEqual(view.url, "/api/mentat/phone_intent")
-        self.assertTrue(view.requires_auth)
+        calls = self.hass.http.register_view.call_args_list
+        self.assertCountEqual([call.args[0].url for call in calls], [
+            "/api/mentat/phone_intent", "/api/mentat/entertainment",
+        ])
+        self.assertTrue(all(call.args[0].requires_auth for call in calls))
+        view = self.view
         self.hass.config_entries.async_loaded_entries.return_value = []
         with self.assertRaises(Unavailable):
             await view.post(Request(self.hass))
@@ -234,97 +238,13 @@ class PhoneIntentTest(unittest.IsolatedAsyncioTestCase):
         exclude = self.handle.await_args.kwargs["intent_filter"]
         self.assertTrue(exclude(recognized(area="Kitchen", domain="lock")))
 
-    async def test_rainforest_playlist_targets_one_authorized_player(self):
-        room, group = "media_player.living_room_ma", "media_player.whole_house"
-        self.user.id = "caller"
-        self.hass.exposed = {room, group}
-        self.hass.states = NS(get=Mock(return_value=NS(state="idle")))
-        call = AsyncMock()
-        self.hass.services = NS(async_call=call)
-        for words, target in [
-            ("Play Olive's Rainforest Mix from the living room.", room),
-            ("Play Olive’s jungle sounds through the living room", room),
-            ("Play Olive's rainforest playlist", group),
-            ("Play rain forest sounds for Olivia on Whole House", group),
-        ]:
-            reply = await phone._handle(self.hass, self.user, words, CALL_ID)
-            self.assertEqual(reply["status"], "handled")
-            call.assert_awaited_once_with("music_assistant", "play_media", {
-                "entity_id": target, "media_id": "builtin://playlist/Olive's Rainforest Music",
-                "media_type": "playlist", "enqueue": "replace",
-            }, blocking=True, context=NS(user_id="caller"))
-            call.reset_mock()
-        self.hass.exposed.remove(room)
-        words = "Play Olive's jungle sounds through the living room"
-        self.assertEqual((await phone._handle(self.hass, self.user, words, CALL_ID))["status"], "handled")
-        self.hass.exposed.add(room)
-        self.user.permissions.check_entity.return_value = False
-        await phone._handle(self.hass, self.user, words, CALL_ID)
-        self.user.permissions.check_entity.assert_called_with(room, "control")
-        self.user.permissions.check_entity.return_value = True
-        for state in [None, NS(state="unavailable")]:
-            self.hass.states.get.return_value = state
-            reply = await phone._handle(self.hass, self.user, words, CALL_ID)
-            self.assertEqual(reply["status"], "handled")
-            self.assertIn("unavailable", reply["speech"])
-        self.handle.assert_not_awaited()
-        self.hass.states.get.return_value = NS(state="idle")
-        for text in ["Don't " + words, words + " and play jazz", "Play Olive's jungle sounds in the den"]:
-            await phone._handle(self.hass, self.user, text, CALL_ID)
-        call.assert_not_awaited()
-
-    async def test_spotify_playlist_match_is_exact_and_account_scoped(self):
-        room, group = "media_player.living_room_ma", "media_player.whole_house"
-        self.user.id = "caller"
-        self.hass.exposed = {room, group}
-        self.hass.states = NS(get=Mock(return_value=NS(state="idle")))
-        call = AsyncMock()
-        self.hass.services = NS(async_call=call)
-        providers = [NS(domain="spotify", instance_id=name, name=f"Spotify [{name} Example]",
-                        available=True) for name in ["Josh", "Justin"]]
-
-        def playlist(name, source, uri):
-            return NS(name=name, uri=uri, provider_mappings=[
-                NS(provider_domain="spotify", provider_instance=source, available=True, in_library=True)
-            ])
-
-        items = [playlist("Work-out", "Josh", "library://playlist/1"),
-                 playlist("Workout", "Justin", "library://playlist/2"),
-                 playlist("Early Bird", "Josh", "library://playlist/3")]
-        listing = AsyncMock(return_value=items)
-        mass = NS(providers=providers, music=NS(get_library_playlists=listing))
-        self.hass.config_entries.async_loaded_entries.return_value = [NS(runtime_data=NS(mass=mass))]
-
-        async def ask(phrase):
-            result = await phone._handle(self.hass, self.user, phrase, CALL_ID)
-            self.assertEqual(result["status"], "handled")
-            self.handle.assert_not_awaited()
-            return result["speech"]
-
-        for phrase, target, number in [
-            ("Play Josh's workout playlist through the living room.", room, 1),
-            ("Play Justin’s Spotify playlist Workout on Whole House", group, 2),
-            ("Play the Early Bird playlist from Spotify in the living room", room, 3),
-            ("Play Justin's workout playlist", group, 2),
-        ]:
-            await ask(phrase)
-            call.assert_awaited_once_with("music_assistant", "play_media", {
-                "entity_id": target, "media_id": f"library://playlist/{number}",
-                "media_type": "playlist", "enqueue": "replace",
-            }, blocking=True, context=NS(user_id="caller"))
-            call.reset_mock()
-        for phrase in ["Play my workout playlist", "Play the workout playlist",
-                       "Play Justin's Early Bird playlist", "Play the workout playlist on the patio",
-                       "Play the early playlist", "Play Early Bird playlist and turn off the lights"]:
-            self.assertTrue(await ask(phrase))
-        listing.side_effect = TimeoutError()
-        self.assertIn("confirm", await ask("Play Josh's workout playlist"))
-        listing.side_effect = None
-        providers.pop()
-        self.assertIn("Justin", await ask("Play Justin's Workout playlist"))
-        self.hass.exposed.remove(room)
-        await ask("Play Josh's workout playlist in the living room")
-        call.assert_not_awaited()
+    async def test_no_playlist_interception(self):
+        self.hass.config_entries.async_forward_entry_setups = AsyncMock()
+        entry = Mock()
+        await mentat.async_setup_entry(self.hass, entry)
+        entry.async_on_unload.assert_not_called()
+        await phone._handle(self.hass, NS(id="caller"), "Play Olive's jungle sounds", CALL_ID)
+        self.handle.assert_awaited_once()
 
     def test_explicit_household_targets(self):
         for match in (

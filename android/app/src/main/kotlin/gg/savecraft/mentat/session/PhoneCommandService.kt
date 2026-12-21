@@ -73,7 +73,9 @@ open class PhoneCommandService : Service() {
                         throw CancellationException("Phone settings changed")
                     }
                     // The lock can change between any two commands on this stream.
-                    if (registered && command !== PhoneCommand.Ping && !deviceUnlocked()) {
+                    if (!registered && command is PhoneCommand.ManageTimer) {
+                        PhoneResult(command.id, "error", "enrollment required")
+                    } else if (registered && command !== PhoneCommand.Ping && !deviceUnlocked()) {
                         PhoneResult(requireNotNull(command.id), "error", "device locked")
                     } else {
                         executor.execute(command)
@@ -113,6 +115,7 @@ open class PhoneCommandService : Service() {
             messageStore = AndroidMessageStore(this),
             clock = SystemClock,
             phoneLocation = PhoneLocation(this),
+            timers = localTimers(this),
         )
 
     protected open fun startForegroundNotification() {
