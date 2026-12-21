@@ -112,10 +112,6 @@ export function createHandler(
 ): RequestListener {
   return (req, res) => {
     const device = hub?.devices.authenticate(req.headers.authorization);
-    if (device?.wakeOnly && req.url !== '/v1/wake/verify' &&
-        (req.url !== '/v1/voice/token' || !req.headers['x-mentat-wake'])) {
-      fail(res, 403, 'verified wake required'); return;
-    }
     if (req.method === 'POST' && req.url === '/v1/wake/verify') {
       if (!hub || device?.kind !== 'phone') { fail(res, 403, 'registered phone required'); return; }
       const controller = new AbortController();

@@ -123,7 +123,13 @@ it('selects one listener, binds a single call and routes its tools only to the w
     const one = { id: randomUUID(), confidence: 1, active: false, headset: false };
     const two = { ...one, id: randomUUID(), active: true, confidence: 0.95 };
     const ha = { ...one, id: randomUUID(), satellite: 'assist_satellite.den' };
-    expect((await post('voice/token', {}, auth('5'))).status).toBe(403);
+    const desk = hub.devices.authenticate(auth('5').authorization);
+    if (!desk) throw new Error('missing desktop');
+    expect(() => hub.devices.bind('voice-android-' + randomUUID(), desk)).toThrow('invalid phone session');
+    const session = 'voice-android-' + randomUUID();
+    hub.devices.bind(session, desk, true);
+    expect(hub.devices.call(session)).toMatchObject({ wake: true, limited: true });
+    hub.devices.release(session);
     expect((await post('voice/token', {}, { ...auth('5'), 'x-mentat-wake': randomUUID() })).status).toBe(403);
     expect((await post('voice/token', {})).status).toBe(403);
     expect((await post('voice/token', {}, auth('3'))).status).toBe(403);
@@ -208,6 +214,7 @@ it('keeps trusted endpoints off the phone listener even for valid phones', async
     expect(await request('/v1/phone/commands', '1', 'GET')).toBe(204);
     expect(await request('/v1/phone/commands', '5', 'GET')).toBe(403);
     expect(await request('/v1/phone/results', '5')).toBe(403);
+    expect(await request('/v1/voice/token', '5')).toBe(403);
     expect(await request('/v1/wake/verify', '5')).toBe(204);
     for (const path of ['/v1/phone/results', '/v1/voice/token', '/v1/wake/verify']) {
       expect(await request(path)).toBe(204);

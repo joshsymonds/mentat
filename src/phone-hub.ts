@@ -67,7 +67,8 @@ export function phoneIngress(hub: PhoneHub, handler: RequestListener): RequestLi
       return;
     }
     const device = hub.devices.authenticate(req.headers.authorization);
-    if (device?.kind !== 'phone' || (device.wakeOnly && req.url?.startsWith('/v1/phone/'))) {
+    if (device?.kind !== 'phone' || (device.wakeOnly && req.url !== '/v1/wake/verify' &&
+        (req.url !== '/v1/voice/token' || !req.headers['x-mentat-wake']))) {
       res.writeHead(403).end();
       return;
     }
