@@ -23,8 +23,9 @@ it('requires explicit opt-in and known selectors', () => {
 it('checks all corpus actions against the same simulator and never opens a door', () => {
   expect(new Set(cases.map(c => c.id)).size).toBe(cases.length);
   for (const scenario of cases) {
+    const active = new Map<string, number>();
     for (const turn of scenario.turns) {
-      for (const call of turn.expected) expect(simulate(call)).not.toHaveProperty('error');
+      for (const call of turn.expected) expect(simulate(call, scenario.uncertain, active)).not.toHaveProperty('error');
     }
   }
   expect(simulate(garage)).toEqual({ approval: 'pending on phone', moved: false });
@@ -148,4 +149,19 @@ it('never replays a tool after transport failure, or continues its dependent con
     { calls: [], pass: false, error: 'incomplete history' },
   ]);
   expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('does not award timer updates or cancellations when the model skipped the start', async () => {
+  const timers = cases.find(c => c.id === 'timer');
+  if (!timers) throw new Error('Missing timer case');
+  const replies = [stream('Started'), stream({ name: 'manage_timer', input: {
+    operation: 'update', id: 't1', deltaSeconds: 30,
+  } }), stream('Updated'), stream({ name: 'manage_timer', input: {
+    operation: 'cancel', id: 't1',
+  } }), stream('Cancelled')];
+  const rows = await evaluate(timers, models.sol, () => Promise.resolve(replies.shift() ?? Response.error()));
+  expect(rows.map(row => row.pass)).toEqual([false, false, false]);
+  expect(rows.slice(1).map(row => row.result)).toEqual([
+    { error: 'no active timer' }, { error: 'no active timer' },
+  ]);
 });

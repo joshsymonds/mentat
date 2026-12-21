@@ -149,23 +149,25 @@ export async function evaluate(scenario: Scenario, model: Model, send: Send, now
           else row.calls.push({ name: b.name.replace(/^mcp__house__/, ''), input: b.input });
         }
         if (!calls.length) {
-          row.pass = isDeepStrictEqual(row.calls, turn.expected) && Boolean(row.text.trim()) !== Boolean(turn.silent);
+          row.pass = !(row.result && 'error' in row.result)
+            && isDeepStrictEqual(row.calls, turn.expected)
+            && Boolean(row.text.trim()) !== Boolean(turn.silent);
           break;
         }
         const call = row.calls[0];
         const tool = calls[0];
         if (round || calls.length !== 1 || !call || !tool) throw new Error('excess calls');
         row.result = simulate(call, scenario.uncertain, timers);
-        if ('error' in row.result) throw new Error('invalid action');
         messages.push({ role: 'user', content: [{
           type: 'tool_result', tool_use_id: tool.id, content: JSON.stringify(row.result),
+          is_error: 'error' in row.result,
         }] });
       }
     } catch (error) {
       interrupted = true;
       const message = error instanceof Error ? error.message : '';
       row.error = signal.aborted ? 'timeout'
-        : /^(HTTP \d+|invalid action|excess calls)$/.test(message) ? message : 'gateway or stream failure';
+        : /^(HTTP \d+|excess calls)$/.test(message) ? message : 'gateway or stream failure';
     }
   }
   return rows;

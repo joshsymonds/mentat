@@ -129,8 +129,10 @@ export function simulate(call: Call, uncertain = false, active = new Map<string,
       const t = result.data;
       if (t.operation === 'list') return { timers: Object.fromEntries(active) };
       const id = t.id ?? 't1';
+      if (t.operation !== 'start' && !active.has(id)) return { error: 'no active timer' };
       if (t.operation === 'cancel') return { id, cancelled: active.delete(id) };
       const duration = t.seconds ?? ((active.get(id) ?? 0) + (t.deltaSeconds ?? 0));
+      if (duration <= 0) return invalid;
       active.set(id, duration);
       return { id, seconds: duration };
     }
