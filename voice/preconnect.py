@@ -473,6 +473,7 @@ class _OpenRecordingHandler(PreConnectAudioHandler):
     def __init__(self, room: rtc.Room, *, timeout: float) -> None:
         super().__init__(room, timeout=timeout)
         self._opened: dict[str, float] = {}
+        self._opening: dict[str, asyncio.Timeout] = {}
 
     def opened_at(self, track_id: str) -> float:
         """When the track's buffer stream opened, on the monotonic clock."""
@@ -480,7 +481,15 @@ class _OpenRecordingHandler(PreConnectAudioHandler):
 
     async def wait_for_data(self, track_id: str) -> list[rtc.AudioFrame]:
         try:
-            frames = await super().wait_for_data(track_id)
+            # An advertised buffer can be missing entirely. Let live audio
+            # through before it overruns the speech recognizer's backlog.
+            # Once this track opens, LiveKit's full transfer timeout applies.
+            async with asyncio.timeout(None if track_id in self._opened else 2.0) as deadline:
+                self._opening[track_id] = deadline
+                try:
+                    frames = await super().wait_for_data(track_id)
+                finally:
+                    self._opening.pop(track_id, None)
         except Exception:
             logger.info("pre-connect cut: path=none dropped=0.00 s")
             raise
@@ -493,6 +502,9 @@ class _OpenRecordingHandler(PreConnectAudioHandler):
         attributes = reader.info.attributes
         if attributes and (track_id := attributes.get("trackId")):
             self._opened[track_id] = time.monotonic()
+            deadline = self._opening.get(track_id)
+            if deadline is not None and not deadline.expired():
+                deadline.reschedule(None)
         await super()._read_audio_task(reader, participant_id)
 
 

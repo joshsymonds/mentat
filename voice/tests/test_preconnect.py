@@ -1085,6 +1085,21 @@ class OpenRecordingHandlerTest(AsyncTest):
 
         self.assertEqual(pre_connect_messages(logs, "pre-connect cut:"), [NO_CUT])
 
+    def test_missing_buffer_releases_live_audio_within_two_seconds(self):
+        with asyncio.Runner(loop_factory=ClockLoop) as runner:
+            runner.run(self._missing_buffer())
+
+    async def _missing_buffer(self):
+        handler = preconnect._OpenRecordingHandler(mock.MagicMock(), timeout=10.0)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        wait = asyncio.create_task(handler.wait_for_data("TR_audio"))
+        await asyncio.sleep(0.1)
+        await arrive(handler, [], track_id="TR_other")
+        with self.assertRaises(TimeoutError):
+            await wait
+        self.assertLessEqual(loop.time() - start, 2.0)
+
     def test_a_buffer_completing_nine_seconds_after_the_wait_begins_is_used(self):
         loop = ClockLoop()
         clock = SimpleNamespace(monotonic=loop.time)
