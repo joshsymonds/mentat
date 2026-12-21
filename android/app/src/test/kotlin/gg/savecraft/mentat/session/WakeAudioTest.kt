@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaRecorder
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,44 +30,52 @@ class WakeAudioTest {
     }
 
     @Test
-    fun mutedAutoplayDoesNotInterruptListeningButUnmutingDoes() {
-        // A client-muted player keeps the music stream active but is absent
-        // from Android's public list of active playback configurations.
-        playback()
-        assertTrue(listener.available())
-        assertTrue(listener.available(recording = true))
-
+    fun musicAllowsWakeDetectionAtNormalLowAndMutedVolume() {
         playback(AudioAttributes.USAGE_MEDIA)
-        assertFalse(listener.available(recording = true))
-        assertFalse(listener.available())
-
-        playback()
-        assertTrue(listener.available())
-    }
-
-    @Test
-    fun mutedMediaDoesNotBlockListeningEvenWithAnUnrelatedNotification() {
-        playback(AudioAttributes.USAGE_NOTIFICATION)
-        assertTrue(listener.available(recording = true))
-        playback(AudioAttributes.USAGE_NOTIFICATION, AudioAttributes.USAGE_GAME)
-        assertFalse(listener.available(recording = true))
-    }
-
-    @Test
-    fun streamMuteAndZeroVolumeAllowListeningUntilSoundReturns() {
-        playback(AudioAttributes.USAGE_MEDIA)
+        for (volume in listOf(4, 1, 0)) {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, volume, 0)
+            assertTrue(listener.available())
+            assertTrue(listener.available(recording = true))
+        }
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, 4, 0)
         shadow.setIsStreamMute(AudioManager.STREAM_MUSIC, true)
         assertTrue(listener.available())
-        shadow.setIsStreamMute(AudioManager.STREAM_MUSIC, false)
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-        assertTrue(listener.available())
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, 4, 0)
-        assertFalse(listener.available())
     }
 
     @Test
-    fun mutedPlaybackDoesNotOverrideMicrophoneGuards() {
+    fun playbackStartingMidWakeDoesNotDropAudioOrVerificationTail() = runTest {
+        val clip = WakeClip()
+        var frames = 0
+        val confidence = readWakeFrames(
+            clip = clip,
+            read = { _, limit -> limit },
+            process = { _, _ ->
+                if (++frames == 1) {
+                    playback(AudioAttributes.USAGE_MEDIA)
+                    null
+                } else 0.8f
+            },
+            available = { listener.available(recording = true) },
+            now = { frames * 260L },
+        )
+        assertEquals(0.8f, checkNotNull(confidence), 0f)
+        assertEquals((2 * 1_280 + 1_600) * 2, checkNotNull(clip.takePcm()).size)
+    }
+
+    @Test
+    fun mutedAutoplayAndNotificationsAllowListening() {
         playback()
+        assertTrue(listener.available())
+        playback(AudioAttributes.USAGE_NOTIFICATION)
+        assertTrue(listener.available(recording = true))
+    }
+
+    @Test
+    fun musicDoesNotOverrideMicrophoneGuards() {
+        playback(AudioAttributes.USAGE_MEDIA)
+        audio.mode = AudioManager.MODE_IN_CALL
+        assertFalse(listener.available())
+        audio.mode = AudioManager.MODE_NORMAL
         audio.isMicrophoneMute = true
         assertFalse(listener.available())
         audio.isMicrophoneMute = false

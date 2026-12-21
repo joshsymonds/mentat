@@ -23,53 +23,19 @@ class WakeClipTest {
     private val hit = WakeDetection(0.75f, active = true, headset = false)
 
     @Test
-    fun lateMuteReportKeepsRecorderButDropsAudioAcrossTheGap() = runTest {
+    fun losingMicrophoneDuringDetectionDiscardsHistory() = runTest {
         val clip = WakeClip()
-        var resets = 0
-        var lastRead = -1L
+        var time = 0L
         val result = readWakeFrames(
             clip = clip,
-            read = { frame, limit ->
-                if (currentTime == lastRead) 0 else {
-                    lastRead = currentTime
-                    frame.fill(if (currentTime < 500) 1 else 2)
-                    limit
-                }
-            },
-            process = { _, _ ->
-                check(currentTime !in 260L..499L)
-                if (currentTime >= 500) hit.confidence else null
-            },
-            available = { true },
-            now = { currentTime },
-            mediaActive = { currentTime in 260L..499L },
-            resetDetector = { resets++ },
+            read = { _, limit -> time += 80; limit },
+            process = { _, _ -> null },
+            available = { time < 250 },
+            now = { time },
         )
-        assertEquals(hit.confidence, checkNotNull(result), 0f)
-        assertEquals(1, resets)
-        val expected = ByteArray(2 * (1_280 + 1_600)) { if (it % 2 == 0) 2 else 0 }
-        assertArrayEquals(expected, clip.takePcm())
-    }
-
-    @Test
-    fun sustainedMediaStopsRecordingAndMediaDuringVerificationTailAbortsImmediately() = runTest {
-        for (inTail in listOf(false, true)) {
-            val clip = WakeClip()
-            var processed = false
-            val start = currentTime
-            val result = readWakeFrames(
-                clip = clip,
-                read = { _, _ -> if (inTail) 1 else 0 },
-                process = { _, _ -> processed = true; hit.confidence },
-                available = { true },
-                now = { currentTime },
-                mediaActive = { !inTail || processed },
-            )
-            assertNull(result)
-            if (inTail) assertEquals(start, currentTime)
-            else assertTrue(currentTime - start in 250L..350L)
-            assertCleared(clip)
-        }
+        assertNull(result)
+        assertEquals(320L, time)
+        assertCleared(clip)
     }
 
     @Test
