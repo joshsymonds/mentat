@@ -6,22 +6,16 @@ import asyncio
 import re
 import unicodedata
 
-from homeassistant.auth.permissions.const import POLICY_CONTROL
-from homeassistant.components import conversation
-from homeassistant.components.homeassistant import exposed_entities
-
-# Keep Olive's aliases in sync with the local Assist automation. That
-# automation already owns these requests on satellites.
+# Aliases apply only to the complete structured name of an unowned playlist.
 _RAINFOREST = r"(?:rain ?forest|jungle) (?:music|sounds|playlist|mix)"
 _OLIVE = re.compile(
     rf"(?:the )?(?:oliv(?:e|ia)'?s {_RAINFOREST}|{_RAINFOREST} for oliv(?:e|ia))"
 )
-_PREFIX = re.compile(r"(?:(?:can|could|will|would) you )?(?:please )?play ")
-_TARGET = re.compile(r" (?:in|on|from|through) (?:the )?(living room(?: speakers?)?|whole house(?:hold)?)$")
-_OWNER = re.compile(r"^(my|josh'?s|justin'?s) ")
-_UNSAFE = re.compile(r'[;"!?]|\b(?:and then|then|if|unless|except|instead|never|not|don.t)\b')
-_ROOM = "media_player.living_room_ma"
-_GROUP = "media_player.whole_house"
+
+
+def is_olive(name: str) -> bool:
+    title = " ".join(name.casefold().replace("’", "'").split())
+    return _OLIVE.fullmatch(title) is not None
 
 
 def _normalize(title):
@@ -29,41 +23,11 @@ def _normalize(title):
     return "".join(c for c in unicodedata.normalize("NFKD", title.casefold()) if c.isalnum())
 
 
-def _parse(question):
-    words = " ".join(question.casefold().replace("’", "'").split()).rstrip("!?.")
-    if not (prefix := _PREFIX.match(words)):
-        return None
-    words = words[prefix.end():].removesuffix(" please")
-    room = False
-    words = words.removesuffix(" from spotify").removesuffix(" on spotify")
-    if target := _TARGET.search(words):
-        room = target[1].startswith("living room")
-        words = words[:target.start()]
-    if _OLIVE.fullmatch(words):
-        return ("olive", "", room)
-    if not re.search(r"\bplaylist\b", words):
-        return None
-    if _UNSAFE.search(words) or len(words) > 180:
-        return ("", "", room)
-    words = words.removesuffix(" from spotify").removesuffix(" on spotify")
-    owner = ""
-    if match := _OWNER.match(words):
-        owner = match[1].removesuffix("s").rstrip("'")
-        words = words[match.end():]
-    words = words.removeprefix("the ").removeprefix("spotify ")
-    # Unrecognized destinations must never turn into default group playback.
-    if re.search(r"\bplaylist (?:in|on|from|through|to|and)\b", words):
-        return ("", "", room)
-    if words.startswith("playlist "):
-        title = words[9:].removeprefix("called ")
-    elif words.endswith(" playlist"):
-        title = words[:-9]
-    else:
-        title = ""
-    return (owner, _normalize(title), room)
-
-
-async def _lookup(hass, owner, title):
+async def lookup(hass, owner: str | None, name: str) -> tuple[str | None, str | None]:
+    """Resolve a full title against one named account or all Spotify sources."""
+    title = _normalize(name)
+    if not title:
+        return None, "Please specify a playlist name."
     entries = hass.config_entries.async_loaded_entries("music_assistant")
     if len(entries) != 1:
         return None, "Music Assistant isn't ready."
@@ -101,66 +65,3 @@ async def _lookup(hass, owner, title):
         return None, ("More than one playlist has that name." if owner else
                       "Whose playlist? Repeat the request with Josh's or Justin's name.")
     return matches.pop(), None
-
-
-async def resolve(hass, question, user, *, satellite=False):
-    """Return a validated (player, URI) or speech, without starting playback."""
-    parsed = _parse(question)
-    if parsed is None:
-        return None
-    owner, title, room = parsed
-    if owner == "olive" and satellite:
-        # The existing automation owns these sentences. Do not play twice.
-        return None
-    if owner == "my":
-        return "Whose playlist? Repeat the request with Josh's or Justin's name."
-    if owner != "olive" and not title:
-        return "Say the playlist name and either living room or Whole House."
-    player = _ROOM if room else _GROUP
-    if not exposed_entities.async_should_expose(hass, conversation.DOMAIN, player) or (
-        user is not None and not user.permissions.check_entity(player, POLICY_CONTROL)
-    ):
-        return "I can't control that player."
-    state = hass.states.get(player)
-    if state is None or state.state in ("unknown", "unavailable"):
-        return "That player is unavailable."
-    if owner == "olive":
-        return player, "builtin://playlist/Olive's Rainforest Music"
-    uri, error = await _lookup(hass, owner, title)
-    return error or (player, uri)
-
-
-async def handle(hass, question, context, user, *, satellite=False):
-    try:
-        result = await resolve(hass, question, user, satellite=satellite)
-        if not isinstance(result, tuple):
-            return result
-        player, uri = result
-        await hass.services.async_call(
-            "music_assistant", "play_media",
-            {"entity_id": player, "media_id": uri, "media_type": "playlist", "enqueue": "replace"},
-            blocking=True, context=context,
-        )
-        where = "in the living room" if player == _ROOM else "on Whole House"
-        return f"Playing the playlist {where}."
-    except Exception:
-        # A service might already have run. Never delegate or retry this turn.
-        return "I couldn't confirm playlist playback."
-
-
-def register(hass):
-    from homeassistant.components.conversation.agent_manager import get_agent_manager
-
-    async def on_playlist(request, _match):
-        user = None
-        if request.context.user_id:
-            user = await hass.auth.async_get_user(request.context.user_id)
-            if user is None:
-                return "I can't control that player."
-        return await handle(hass, request.text, request.context, user, satellite=True)
-
-    prefix = "[(can|could|will|would) you] [please] play "
-    return get_agent_manager(hass).register_trigger(
-        [prefix + "{title} playlist [{destination}]", prefix + "[{owner}] playlist {title}"],
-        on_playlist,
-    )
