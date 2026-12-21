@@ -139,6 +139,26 @@ it('routes only current registered speech across HTTP, HA, two phones and the mo
         metrics: expect.objectContaining({ cost_usd: 0, input_tokens: route === 'local' ? 0 : 1 }) as unknown,
       }));
     }
+    for (const [caller, question] of [
+      [session, "Play Olive's Rainforest Mix from the living room."],
+      [session_id, "Play Olive’s jungle sounds through the living room"],
+      [session_id, "Play Olive's rainforest music"],
+    ] as const) {
+      home.mockClear().mockResolvedValueOnce(Response.json({ status: 'handled', speech: 'Playing rainforest music.' }));
+      const result = await post({ ...turn(question), session_id: caller });
+      expect(await result.text()).toContain('Playing rainforest music.');
+      expect(home).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8123/api/mentat/phone_intent',
+        expect.objectContaining({ body: JSON.stringify({
+          question, conversation_id: hub.devices.call(caller)?.conversationId,
+        }) }));
+    }
+    home.mockClear();
+    for (const words of ["Don't play Olive's jungle sounds through the living room",
+      "Play Olive's jungle sounds through the living room and turn on the oven",
+      "Play my podcast from yesterday"]) {
+      expect(await say(words)).toContain('upstream');
+    }
+    expect(home).not.toHaveBeenCalled();
     expect(JSON.stringify(recorded.mock.calls)).not.toMatch(/History|Set a timer for an hour|fixture/);
   } finally {
     await backend.close();

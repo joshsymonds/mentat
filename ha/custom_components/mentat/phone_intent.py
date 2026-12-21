@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from aiohttp import web
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import conversation, http
+from homeassistant.components.homeassistant import exposed_entities
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import chat_session, intent, network
 
@@ -203,6 +204,46 @@ def _reply(response: intent.IntentResponse | None) -> dict[str, str]:
     return {"status": "handled", "speech": speech}
 
 
+# Keep this narrow exception in sync with the living-room media sentences.
+# No arbitrary script or sentence triggers run on behalf of phone calls.
+_RAINFOREST = r"(?:rain ?forest|jungle) (?:music|sounds|playlist|mix)"
+_OLIVE_PLAYLIST = re.compile(
+    r"(?:(?:can|could|will|would) you )?(?:please )?play (?:the )?"
+    rf"(?:oliv(?:e|ia)['’]?s {_RAINFOREST}|{_RAINFOREST} for oliv(?:e|ia))"
+    r"(?: (?:in|on|from|through) (?:the )?(?:(?P<room>living room)(?: speakers?)?|whole house))?"
+    r"(?: please)?[.?!]*",
+    re.IGNORECASE,
+)
+
+
+async def _play_rainforest(
+    hass: HomeAssistant, user: User, context: Context, room: bool
+) -> dict[str, str]:
+    player = "media_player.living_room_ma" if room else "media_player.whole_house"
+    if not exposed_entities.async_should_expose(
+        hass, conversation.DOMAIN, player
+    ) or not user.permissions.check_entity(player, POLICY_CONTROL):
+        return {"status": "handled", "speech": "I can't control that player."}
+
+    state = hass.states.get(player)
+    if state is None or state.state in ("unknown", "unavailable"):
+        return {"status": "handled", "speech": "That player is unavailable."}
+
+    await hass.services.async_call(
+        "music_assistant", "play_media",
+        {
+            "entity_id": player,
+            "media_id": "builtin://playlist/Olive's Rainforest Music",
+            "media_type": "playlist",
+            "enqueue": "replace",
+        },
+        blocking=True,
+        context=context,
+    )
+    where = "in the living room" if room else "on Whole House"
+    return {"status": "handled", "speech": f"Playing Olive's rainforest music {where}."}
+
+
 async def _handle(
     hass: HomeAssistant, user: User, question: str, call_id: str
 ) -> dict[str, str]:
@@ -218,6 +259,9 @@ async def _handle(
         return not _allowed(hass, user, result)
 
     context = Context(user_id=user.id)
+    if playlist := _OLIVE_PLAYLIST.fullmatch(" ".join(question.split())):
+        return await _play_rainforest(hass, user, context, bool(playlist["room"]))
+
     with chat_session.async_get_chat_session(
         hass, f"mentat-phone-{call_id}", context=context
     ) as session:

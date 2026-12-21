@@ -63,6 +63,9 @@ FAKES = {
     "homeassistant.config_entries": NS(ConfigEntry=object),
     "homeassistant.const": NS(Platform=NS(CONVERSATION="conversation")),
     "homeassistant.core": NS(HomeAssistant=object, Context=NS),
+    "homeassistant.components.homeassistant": NS(exposed_entities=NS(
+        async_should_expose=lambda hass, assistant, entity: entity in hass.exposed
+    )),
     "homeassistant.components": NS(conversation=ASSIST, http=HTTP),
     "homeassistant.helpers": NS(
         intent=INTENT,
@@ -230,6 +233,45 @@ class PhoneIntentTest(unittest.IsolatedAsyncioTestCase):
         await self.view.post(Request(self.hass))
         exclude = self.handle.await_args.kwargs["intent_filter"]
         self.assertTrue(exclude(recognized(area="Kitchen", domain="lock")))
+
+    async def test_rainforest_playlist_targets_one_authorized_player(self):
+        room, group = "media_player.living_room_ma", "media_player.whole_house"
+        self.user.id = "caller"
+        self.hass.exposed = {room, group}
+        self.hass.states = NS(get=Mock(return_value=NS(state="idle")))
+        call = AsyncMock()
+        self.hass.services = NS(async_call=call)
+        for words, target in [
+            ("Play Olive's Rainforest Mix from the living room.", room),
+            ("Play Olive’s jungle sounds through the living room", room),
+            ("Play Olive's rainforest playlist", group),
+            ("Play rain forest sounds for Olivia on Whole House", group),
+        ]:
+            reply = await phone._handle(self.hass, self.user, words, CALL_ID)
+            self.assertEqual(reply["status"], "handled")
+            call.assert_awaited_once_with("music_assistant", "play_media", {
+                "entity_id": target, "media_id": "builtin://playlist/Olive's Rainforest Music",
+                "media_type": "playlist", "enqueue": "replace",
+            }, blocking=True, context=NS(user_id="caller"))
+            call.reset_mock()
+        self.hass.exposed.remove(room)
+        words = "Play Olive's jungle sounds through the living room"
+        self.assertEqual((await phone._handle(self.hass, self.user, words, CALL_ID))["status"], "handled")
+        self.hass.exposed.add(room)
+        self.user.permissions.check_entity.return_value = False
+        await phone._handle(self.hass, self.user, words, CALL_ID)
+        self.user.permissions.check_entity.assert_called_with(room, "control")
+        self.user.permissions.check_entity.return_value = True
+        for state in [None, NS(state="unavailable")]:
+            self.hass.states.get.return_value = state
+            reply = await phone._handle(self.hass, self.user, words, CALL_ID)
+            self.assertEqual(reply["status"], "handled")
+            self.assertIn("unavailable", reply["speech"])
+        self.handle.assert_not_awaited()
+        self.hass.states.get.return_value = NS(state="idle")
+        for text in ["Don't " + words, words + " and play jazz", "Play Olive's jungle sounds in the den"]:
+            await phone._handle(self.hass, self.user, text, CALL_ID)
+        call.assert_not_awaited()
 
     def test_explicit_household_targets(self):
         for match in (

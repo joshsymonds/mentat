@@ -23,6 +23,10 @@ function householdRequest(question: string): boolean {
     .replace(/^(?:(?:can|could|will|would) you )?(?:please )?/, '');
   if (/["“”\n\r;!?]|\b(?:and|or|then|if|when|unless|except|instead|don't|never|not|phone|timer|alarm|call|text|message|send|remind|email)\b/.test(words)) return false;
   if (/^(?:turn|switch|dim|brighten|adjust|increase|decrease|raise|lower|mute|unmute)\b/.test(words)) return true;
+  // Named household playlists can have a default player. Assist checks the
+  // complete phrase and authorizes the requested destination.
+  if (/^play\b/.test(words) && /\boliv(?:e|ia)(?:['’]?s)?\b/.test(words) &&
+    /\b(?:rain ?forest|jungle) (?:music|sounds|mix|playlist)\b/.test(words)) return true;
   if (/^(?:play|pause|resume|stop|skip|next|previous)\b.+\b(?:in|on)\b/.test(words)) return true;
   return /^(?:set|change|make|is|are|what|which|how|tell me)\b/.test(words) &&
     /\b(?:lights?|lamps?|fans?|thermostats?|temperature|humidity|brightness|volume|music|speakers?|tv|heating|air conditioning)\b/.test(words);
