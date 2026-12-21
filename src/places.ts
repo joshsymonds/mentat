@@ -6,6 +6,7 @@ export interface PlaceCandidate {
   name: string;
   address: string;
   place_id: string;
+  straight_line_m?: number;
   lat: number;
   lng: number;
 }
@@ -24,6 +25,7 @@ export interface SearchPlacesOptions {
   query: string;
   locality?: string;
   location?: PlacesLocation;
+  nearest?: boolean;
   apiKey: string;
   fetch?: typeof globalThis.fetch;
 }
@@ -33,6 +35,7 @@ export async function searchPlaces({
   query,
   locality,
   location,
+  nearest = false,
   apiKey,
   fetch: fetchFn = globalThis.fetch,
 }: SearchPlacesOptions): Promise<PlaceCandidate[]> {
@@ -43,6 +46,10 @@ export async function searchPlaces({
       : query;
   const body: Record<string, unknown> = { textQuery: searchQuery, pageSize: 5 };
   if (location !== undefined) {
+    if (nearest) {
+      body.rankPreference = 'DISTANCE';
+      body.pageSize = 20;
+    }
     body.locationBias = {
       circle: {
         center: { latitude: location.lat, longitude: location.lng },
@@ -64,7 +71,21 @@ export async function searchPlaces({
     throw new Error(`Places request failed with status ${String(response.status)}`);
   }
   const payload: unknown = await response.json();
-  return parseCandidates(payload).slice(0, 3);
+  const candidates = parseCandidates(payload);
+  if (location === undefined) return candidates.slice(0, 3);
+  const measured = candidates.map(place => ({
+    ...place,
+    straight_line_m: distanceMeters(location, place),
+  }));
+  if (nearest) measured.sort((a, b) => a.straight_line_m - b.straight_line_m);
+  return measured.slice(0, 3);
+}
+
+function distanceMeters(from: PlacesLocation, to: PlacesLocation): number {
+  const rad = Math.PI / 180;
+  const a = Math.sin((to.lat - from.lat) * rad / 2) ** 2 +
+    Math.cos(from.lat * rad) * Math.cos(to.lat * rad) * Math.sin((to.lng - from.lng) * rad / 2) ** 2;
+  return Math.round(2 * 6_371_000 * Math.asin(Math.sqrt(Math.min(1, a))));
 }
 
 function parseCandidates(payload: unknown): PlaceCandidate[] {
@@ -106,8 +127,8 @@ function parseCandidate(value: unknown): PlaceCandidate {
     address === '' ||
     typeof placeId !== 'string' ||
     placeId === '' ||
-    !finiteNumber(lat) ||
-    !finiteNumber(lng)
+    !finiteNumber(lat) || Math.abs(lat) > 90 ||
+    !finiteNumber(lng) || Math.abs(lng) > 180
   ) {
     throw new Error('Place is missing required fields');
   }

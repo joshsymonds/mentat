@@ -78,8 +78,10 @@ function locationFromPayload(payload: Record<string, unknown> | undefined): Plac
   if (payload === undefined) {
     return undefined;
   }
-  const { lat, lng } = payload as Partial<PhoneLocationPayload>;
-  return typeof lat === 'number' && Number.isFinite(lat) && typeof lng === 'number' && Number.isFinite(lng)
+  const { lat, lng, age_s } = payload as Partial<PhoneLocationPayload>;
+  // Android can return a cached fix up to ten minutes old, too old for a moving caller.
+  if (typeof age_s !== 'number' || !Number.isFinite(age_s) || age_s < 0 || age_s > 60) return undefined;
+  return typeof lat === 'number' && Math.abs(lat) <= 90 && typeof lng === 'number' && Math.abs(lng) <= 180
     ? { lat, lng }
     : undefined;
 }
@@ -224,10 +226,12 @@ export async function handleMcp(
     'find_places',
     {
       description:
-        'Search for a named place near the phone. If the phone cannot provide a fresh location, ask roughly where the caller is and call again with locality.',
-      inputSchema: { query: z.string().min(1), locality: z.string().min(1).optional() },
+        'Search near the phone. Set nearest=true for closest matches. straight_line_m estimates distance from the phone in meters as the crow flies. If location is unavailable, ask where the caller is and retry with locality.',
+      inputSchema: {
+        query: z.string().min(1), locality: z.string().min(1).optional(), nearest: z.boolean().optional(),
+      },
     },
-    async ({ query, locality }) => {
+    async ({ query, locality, nearest = false }) => {
       if (places.apiKey === undefined || places.apiKey.trim() === '') {
         return textResult(PLACES_UNCONFIGURED);
       }
@@ -244,6 +248,7 @@ export async function handleMcp(
       try {
         const candidates = await searchPlaces({
           query,
+          nearest,
           ...(locality !== undefined && { locality }),
           ...(location !== undefined && { location }),
           apiKey: places.apiKey,

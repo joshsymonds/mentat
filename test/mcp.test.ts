@@ -11,7 +11,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { nullLogger } from '../src/log.ts';
 import { PhoneBridge } from '../src/phone.ts';
 import { SessionTracker, createHandler } from '../src/server.ts';
-import type { PlacesDeps } from '../src/places.ts';
+import { searchPlaces, type PlacesDeps } from '../src/places.ts';
 import type { Backend } from '../src/backend.ts';
 import { createServer, type Server } from 'node:http';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -845,7 +845,21 @@ describe('POST /mcp', () => {
     await client.close();
     bridge.close();
   });
-  it('finds nearby places from phone location and returns navigable candidates', async () => {
+  it('preserves relevance order for named places and reports distances only with a fix', async () => {
+    const fetch = vi.fn(() => Promise.resolve(new Response(JSON.stringify({
+      places: [0.02, 0.01].map((latitude, index) => ({
+        id: String(index), displayName: { text: 'Cafe' }, formattedAddress: 'Main St',
+        location: { latitude, longitude: 0 },
+      })),
+    }))));
+    const options = { query: 'Cafe', apiKey: 'places-key', fetch };
+    const named = await searchPlaces({ ...options, location: { lat: 0, lng: 0 } });
+    expect(named.map(place => place.straight_line_m)).toEqual([2224, 1112]);
+    const local = await searchPlaces({ ...options, nearest: true, locality: 'Town' });
+    expect(local[0]).not.toHaveProperty('straight_line_m');
+  });
+
+  it('ranks all nearby places by distance from the phone before limiting navigable results', async () => {
     const placesFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const inputUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       expect(inputUrl).toBe('https://places.googleapis.com/v1/places:searchText');
@@ -856,7 +870,8 @@ describe('POST /mcp', () => {
       if (typeof init?.body !== 'string') throw new Error('missing request body');
       expect(JSON.parse(init.body)).toEqual({
         textQuery: 'coffee',
-        pageSize: 5,
+        pageSize: 20,
+        rankPreference: 'DISTANCE',
         locationBias: {
           circle: { center: { latitude: 45.52, longitude: -122.67 }, radius: 20000 },
         },
@@ -866,7 +881,7 @@ describe('POST /mcp', () => {
           { id: 'place-1', displayName: { text: 'Coffee One' }, formattedAddress: '1 Main St, Portland, OR', location: { latitude: 45.521, longitude: -122.671 } },
           { id: 'place-2', displayName: { text: 'Coffee Two' }, formattedAddress: '2 Main St, Portland, OR', location: { latitude: 45.522, longitude: -122.672 } },
           { id: 'place-3', displayName: { text: 'Coffee Three' }, formattedAddress: '3 Main St, Portland, OR', location: { latitude: 45.523, longitude: -122.673 } },
-          { id: 'place-4', displayName: { text: 'Coffee Four' }, formattedAddress: '4 Main St, Portland, OR', location: { latitude: 45.524, longitude: -122.674 } },
+          { id: 'place-4', displayName: { text: 'Coffee Four' }, formattedAddress: '4 Main St, Portland, OR', location: { latitude: 45.52, longitude: -122.669 } },
         ],
       })));
     });
@@ -881,7 +896,7 @@ describe('POST /mcp', () => {
     const client = new Client({ name: 'test-client', version: '1.0.0' });
     await client.connect(transport as Transport);
 
-    const call = client.callTool({ name: 'find_places', arguments: { query: 'coffee' } });
+    const call = client.callTool({ name: 'find_places', arguments: { query: 'coffee', nearest: true } });
     const command = JSON.parse(await readLine(reader)) as Record<string, unknown>;
     expect(command).toMatchObject({ kind: 'location' });
     await fetch(`${base}/v1/phone/results`, {
@@ -889,20 +904,20 @@ describe('POST /mcp', () => {
       body: JSON.stringify({ id: command.id, status: 'ok', detail: 'located', payload: { lat: 45.52, lng: -122.67, accuracy_m: 12, age_s: 3 } }),
     });
     const result = await call;
+    await client.close();
+    bridge.close();
+    await reader.cancel();
     expect(result).toMatchObject({
       content: [{
         type: 'text',
         text: JSON.stringify([
-          { name: 'Coffee One', address: '1 Main St, Portland, OR', place_id: 'place-1', lat: 45.521, lng: -122.671 },
-          { name: 'Coffee Two', address: '2 Main St, Portland, OR', place_id: 'place-2', lat: 45.522, lng: -122.672 },
-          { name: 'Coffee Three', address: '3 Main St, Portland, OR', place_id: 'place-3', lat: 45.523, lng: -122.673 },
+          { name: 'Coffee Four', address: '4 Main St, Portland, OR', place_id: 'place-4', lat: 45.52, lng: -122.669, straight_line_m: 78 },
+          { name: 'Coffee One', address: '1 Main St, Portland, OR', place_id: 'place-1', lat: 45.521, lng: -122.671, straight_line_m: 136 },
+          { name: 'Coffee Two', address: '2 Main St, Portland, OR', place_id: 'place-2', lat: 45.522, lng: -122.672, straight_line_m: 272 },
         ]),
       }],
     });
     expect(placesFetch).toHaveBeenCalledOnce();
-    await client.close();
-    bridge.close();
-    await reader.cancel();
   });
 
   it('requires locality when phone location is unavailable and searches without bias after locality', async () => {
@@ -929,6 +944,18 @@ describe('POST /mcp', () => {
       body: JSON.stringify({ id: firstCommand.id, status: 'error', detail: 'location unavailable' }),
     });
     expect(textContent((await unavailable) as unknown)).toContain('ask roughly where the caller is');
+    expect(placesFetch).not.toHaveBeenCalled();
+
+    const stale = client.callTool({ name: 'find_places', arguments: { query: 'coffee', nearest: true } });
+    const staleCommand = JSON.parse(await readLine(reader)) as Record<string, unknown>;
+    await fetch(`${base}/v1/phone/results`, {
+      method: 'POST',
+      body: JSON.stringify({
+        id: staleCommand.id, status: 'ok', detail: 'located',
+        payload: { lat: 45.52, lng: -122.67, age_s: 61, accuracy_m: 12 },
+      }),
+    });
+    expect(textContent(await stale)).toContain('ask roughly where the caller is');
     expect(placesFetch).not.toHaveBeenCalled();
 
     const withLocality = client.callTool({ name: 'find_places', arguments: { query: 'coffee', locality: 'Beaverton' } });
