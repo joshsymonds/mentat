@@ -115,10 +115,6 @@ export class TurnTiming {
     this.readyMs = this.elapsed();
   }
 
-  markLocal(): void {
-    this.doneMs = this.elapsed();
-  }
-
   /** Feeds one raw SDK message, as streamTurn reads it. */
   observe(message: unknown): void {
     const at = this.elapsed();

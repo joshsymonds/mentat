@@ -28,15 +28,13 @@ export class TurnHistory {
     this.ids = { session: turn.sessionId, turn: turn.voiceInput?.id ?? turn.historyId ?? randomUUID() };
   }
 
-  route(turn: Turn, sent?: { model: string; bytes: number }): void {
+  route(turn: Turn, sent: { model: string; bytes: number }): void {
     const question = recallQuestion(turn);
-    if (sent) {
-      this.model?.finish();
-      this.model = new ModelHistory(this.ids.session, this.ids.turn, sent.model);
-    }
+    this.model?.finish();
+    this.model = new ModelHistory(this.ids.session, this.ids.turn, sent.model);
     history({
-      ...this.ids, event: sent ? 'route.model' : 'route.local',
-      ...(sent && { model: sent.model, metrics: { sent_bytes: sent.bytes } }),
+      ...this.ids, event: 'route.model',
+      model: sent.model, metrics: { sent_bytes: sent.bytes },
       ...(question !== undefined && { text: question }),
     });
   }

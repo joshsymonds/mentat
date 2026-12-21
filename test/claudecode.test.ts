@@ -1068,10 +1068,12 @@ describe('ClaudeCode turns', () => {
     ]) await collect(await backend.converse({ sessionId, text, meta: context }));
     expect(fake.calls).toBe(1);
     expect(fake.optionsSeen[0]?.systemPrompt).not.toContain('snapshot');
+    const clock = JSON.stringify(fake.inputs[0]?.message.content).match(/\[Local time is [^\]]+\]/)?.[0];
+    expect(clock).toBeTruthy();
     expect(fake.inputs.map(input => input.message.content)).toEqual([
-      [{ type: 'text', text: '[spoken in: Den]\n[Room snapshot for this turn only. Lights on among recent reports: 0 of 2. No playback reported. Verify before acting.]\nHow about here?' }],
-      [{ type: 'text', text: '[spoken in: Hall]\n[Room snapshot for this turn only. Playback reported. Verify before acting.]\nHow about here?' }],
-      [{ type: 'text', text }],
+      [{ type: 'text', text: '[spoken in: Den]\n[Room snapshot for this turn only. Lights on among recent reports: 0 of 2. No playback reported. Verify before acting.]\n' + String(clock) + '\nHow about here?' }],
+      [{ type: 'text', text: '[spoken in: Hall]\n[Room snapshot for this turn only. Playback reported. Verify before acting.]\n' + String(clock) + '\nHow about here?' }],
+      [{ type: 'text', text: String(clock) + '\n' + text }],
     ]);
     await backend.close();
   });
@@ -1095,7 +1097,7 @@ describe('ClaudeCode turns', () => {
     ]) await collect(await backend.converse({ sessionId, text, meta: { ...meta, ...overrides } }));
     await collect(await backend.converse({ sessionId: 'chat', text, meta }));
     for (const input of fake.inputs) {
-      expect(input.message.content).toEqual([{ type: 'text', text: expect.stringMatching(/^(?:\[spoken in: Den\]\n)?Is it bright\?$/) as string }]);
+      expect(input.message.content).toEqual([{ type: 'text', text: expect.stringMatching(/^(?:\[spoken in: Den\]\n)?(?:\[Local time is [^\]]+\]\n)?Is it bright\?$/) as string }]);
     }
     await backend.close();
   });
@@ -1250,7 +1252,7 @@ describe('ClaudeCode turns', () => {
     await collect(await backend.converse({ sessionId, meta, text: 'Apple orchard?' }));
     expect(recall).toHaveBeenCalledExactlyOnceWith('Apple orchard?');
     expect(fake.inputs[0]?.message.content).toEqual([{ type: 'text', text }]);
-    expect(fake.inputs[1]?.message.content).toEqual([{ type: 'text', text: '[spoken in: Hall]\nApple orchard?' }]);
+    expect(fake.inputs[1]?.message.content).toEqual([{ type: 'text', text: expect.stringMatching(/^\[spoken in: Hall\]\n\[Local time is [^\]]+\]\nApple orchard\?$/) as string }]);
     await backend.close();
   });
 
