@@ -109,7 +109,7 @@ def _volume_targets(audio, room_only):
     # every possible destination, even if the playing device changes.
     if audio == "TV":
         return [_AVR]
-    room = [_PLAYERS["living room"], "media_player.living_room"]
+    room = [_PLAYERS["living room"]]
     if room_only:
         return room
     return [_PLAYERS["whole house"], *room, "media_player.gnomon"]

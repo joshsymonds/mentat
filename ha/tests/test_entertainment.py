@@ -128,6 +128,7 @@ class EntertainmentTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.post({"action": "status"}))["ok"])
 
     async def test_volume_and_olive_scripts_once(self):
+        self.hass.exposed.discard("media_player.living_room")
         for audio, direction, room in [("music", "up", True), ("TV", "down", False)]:
             fields = dict(audio=audio, direction=direction, room_only=room)
             result = await self.post({"action": "volume", **fields})
