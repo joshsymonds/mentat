@@ -83,23 +83,23 @@ The experimental duplex path does not send these observations.
 
 ### Voice routing
 
-Registered Android calls and household speakers use the same local clock
-and date answers when the current question reaches Mentat. The phone sends
-its time zone at call start. A missing or invalid zone uses the home clock.
-English phone requests for a single unambiguous timer go to that phone.
-Android can confirm launching its timer app. Speaker timers stay on Assist.
+After wake and admission checks, the model interprets every request on the
+phone, desktop and household speakers. It receives a fresh local clock.
+The phone supplies its time zone at call start. A missing or invalid zone
+uses the home clock. There is no sentence-based action or answer path.
 
-The worker supplies a separate current utterance and a unique turn ID for
-eligible English calls. The daemon only accepts these from a registered
-worker on a bound phone call. It checks that the utterance matches the last
-question, then reserves the ID for the call's lifetime. History cannot
-trigger this dispatch. Simple household requests go to the loopback Assist
-intent endpoint using the existing Home Assistant credential. Name a room
-or device, for example “turn on the kitchen lights”. Assist checks exposed
-targets and restricts control to lights, fans, climate and media players.
-Only a definite miss falls through to the upstream model. An uncertain
-outcome ends the turn without a retry. The model keeps each surface's
-existing tool permissions. No local generative model is used.
+The worker supplies a unique turn ID even when it omits the optional
+current question for privacy. The daemon verifies the registered call
+and reserves the ID until the call ends. It never resubmits a voice turn
+if the model stream fails. A device may already have acted.
+
+The model can inspect exposed devices, control lights, fans, climate and
+media players, select the TV input, and play playlists. It can check
+monitored doors and windows and request garage movement. A separate
+approval on the owner's phone is required for either direction. The daemon
+calls fixed HA endpoints on loopback. The model has no generic HA intent
+tool. Timers belong to the originating Voice PE, Android phone or desktop.
+Android needs exact alarm access, an unlocked device and audible alarms.
 
 ### Shared everyday recall
 

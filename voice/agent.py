@@ -212,8 +212,8 @@ def is_sms_decline(text: str) -> bool:
     )
 
 
-def is_local_voice_question(question: str) -> bool:
-    """Leave unsafe text and sensitive requests to the full conversation."""
+def can_share_voice_question(question: str) -> bool:
+    """Limit optional recall metadata. Every question still goes to the model."""
     if len(question) > 500 or not question.strip() or not question.isprintable():
         return False
     # Be conservative even for SMS wording outside the speech buffer's triggers.
@@ -1250,7 +1250,7 @@ class FrontAgent(Agent):
             and not sms_request
             and not self._sms_consent
             and not self._voice_mode_note
-            and is_local_voice_question(question)
+            and can_share_voice_question(question)
         )
         sms_mode = sms_request
         sms_declined = self._sms_consent and is_sms_decline(question)
@@ -1310,7 +1310,7 @@ class FrontAgent(Agent):
                     voice_language=self._voice_language,
                     **owner_options,
                 )
-                # Replay protection also covers turns excluded from local routing.
+                # Replay protection is independent of optional recall metadata.
                 payload.setdefault("meta", {})["turn_id"] = turn_id
                 if include_voice_input:
                     payload["voice_input"] = {"id": turn_id, "question": question}
