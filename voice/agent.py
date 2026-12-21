@@ -778,7 +778,7 @@ class FrontAgent(Agent):
             diagnostics.track(handle, language="en")
 
     async def on_user_turn_completed(self, chat_ctx: Any, new_message: Any) -> None:
-        """Start backend work immediately, merging only a short continuation."""
+        """Merge short continuations only while the previous turn awaits dispatch."""
         self._scribe_commits.close_line()
         committed = str(getattr(new_message, "text_content", ""))
         question = committed.strip()
@@ -1310,8 +1310,13 @@ class FrontAgent(Agent):
                     voice_language=self._voice_language,
                     **owner_options,
                 )
+                # Replay protection also covers turns excluded from local routing.
+                payload.setdefault("meta", {})["turn_id"] = turn_id
                 if include_voice_input:
                     payload["voice_input"] = {"id": turn_id, "question": question}
+                # Cancellation after POST starts can't undo a dispatched command.
+                self._turn_started_at = None
+                self._turn_text = ""
                 async with http.post(
                     f"{self._mentat_url}/v1/conversation",
                     json=payload,
