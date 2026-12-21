@@ -614,9 +614,8 @@ describe('buildOptions mcp surface', () => {
     );
   }
 
-  it('mcp surface: attaches homeassistant always loaded to home-assistant sessions and leaves the other server unchanged', () => {
+  it('mcp surface: keeps generic HA mutations out of home-assistant sessions', () => {
     expect(optionsFor({ surface: 'home-assistant' }).mcpServers).toEqual({
-      homeassistant: { ...homeAssistant, alwaysLoad: true },
       local: { type: 'stdio', command: '/bin/mcp' },
     });
   });
@@ -1210,8 +1209,14 @@ describe('ClaudeCode turns', () => {
     const memory = { index: vi.fn().mockResolvedValue('unrelated canary') };
     const fake = fakeQuery(() => [resultMsg('cli-uuid', 'ok')], 1);
     const backend = new ClaudeCode(makeConfig({ queryFn: fake.fn, systemPrompt: 'prompt', memory }));
-    for (const text of ['hello', 'hi again']) {
-      await collect(await backend.converse({ sessionId: 's1', text, meta: { surface } }));
+    const send = async (text: string) => collect(await backend.converse({ sessionId: 's1', text, meta: { surface } }));
+    await send('hello');
+    if (surface === 'chat') {
+      await send('hi again');
+    } else {
+      await expect(send('switch to Apple TV')).rejects.toThrow('session ended mid-turn');
+      expect(fake.calls).toBe(1);
+      await send('new request');
     }
     expect(fake.calls).toBe(2);
     expect(memory.index).not.toHaveBeenCalled();

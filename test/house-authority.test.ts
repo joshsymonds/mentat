@@ -26,7 +26,7 @@ const request = { admission, text: 'trial-canary' };
 const ordinary = { sessionId: 'ordinary', meta: { surface: 'home-assistant' }, text: 'ordinary question' };
 const fixture = readFileSync(new URL('./fixtures/turn-with-tool.jsonl', import.meta.url), 'utf8');
 const result = JSON.parse(fixture.trim().split('\n').at(-1) ?? '') as Record<string, unknown>;
-const ha = 'mcp__homeassistant__HassTurnOn';
+const ha = 'mcp__house__home_devices';
 const signal = new AbortController().signal;
 
 beforeEach(() => {
@@ -100,6 +100,8 @@ it('both permission paths enforce active household authority', async () => {
   for (const tool of ['send_sms', 'memory_lookup', 'memory_save', 'end_conversation', 'set_voice_mode', 'unknown']) {
     await check(children[0], 'mcp__mentat__' + tool, false);
   }
+  await check(children[0], 'mcp__homeassistant__HassTurnOn', false);
+  await check(children[0], 'mcp__homeassistant__intent__HassCancelAllTimers', false);
   const old = children[0]?.canUseTool?.('ToolSearch', {}, { signal, toolUseID: 'late' });
   await drain(stream);
   const next = await dispatchHousehold(backend, request);

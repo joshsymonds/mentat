@@ -106,3 +106,21 @@ it('uses typed actions for exposed devices without replaying any spoken sentence
       expect.objectContaining({ body: JSON.stringify({ action: 'on', entities: ['light.kitchen'] }) }));
   } finally { await client.close(); devices.close(); }
 });
+
+it('returns only known timer failures and validated matches to the model', async () => {
+  const { call, dispatch, client, devices } = await setup(true);
+  try {
+    const timers = [{ id: 'a', remainingSeconds: 20, label: 'tea' }];
+    for (const reason of ['exact alarm permission required', 'alarm volume is muted', 'ambiguous']) {
+      dispatch.mockRejectedValueOnce(Error(JSON.stringify({ error: reason, timers, operation: 'cancel' })));
+      const result = await call('manage_timer', { operation: 'cancel', label: reason });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain(reason);
+      if (reason === 'ambiguous') expect(JSON.stringify(result.content)).toContain('tea');
+    }
+    dispatch.mockRejectedValueOnce(Error('private device detail'));
+    const unknown = await call('manage_timer', { operation: 'list' });
+    expect(JSON.stringify(unknown.content)).toContain('Outcome unknown');
+    expect(JSON.stringify(unknown.content)).not.toContain('private');
+  } finally { await client.close(); devices.close(); }
+});

@@ -37,7 +37,7 @@ export type PolicyFn = (
 /** The surface of turns from the shared household speaker (Home Assistant). */
 const HOUSEHOLD_SURFACE = 'home-assistant';
 
-/** Exact tool names the household speaker may use; mcp__homeassistant__* is a prefix. */
+/** Exact tool names the household speaker may use. */
 export const HOUSE_TOOLS = ['mcp__house__home_devices', 'mcp__house__entertainment', 'mcp__house__manage_timer',
   'mcp__house__house_openings', 'mcp__house__request_garage_door'];
 
@@ -49,7 +49,7 @@ const HOUSEHOLD_TOOLS = new Set<string>([
 ]);
 
 function householdAllowed(toolName: string): boolean {
-  return HOUSEHOLD_TOOLS.has(toolName) || toolName.startsWith('mcp__homeassistant__');
+  return HOUSEHOLD_TOOLS.has(toolName);
 }
 
 /**

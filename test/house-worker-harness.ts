@@ -89,7 +89,7 @@ const backend = new ObservedBackend({
               !options.resume;
           }
           prompts.push(content);
-          const tool = phone ? 'mcp__mentat__send_sms' : 'mcp__homeassistant__HassTurnOn';
+          const tool = phone ? 'mcp__mentat__send_sms' : 'mcp__house__home_devices';
           const signal = new AbortController().signal;
           const permission = await options.canUseTool?.(tool, {}, { signal, toolUseID: 'probe' });
           clean &&= permission?.behavior === 'allow';

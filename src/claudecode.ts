@@ -252,9 +252,6 @@ function haReferenceSection(prompt: string): string {
   ].join('\n\n');
 }
 
-/** The operator-configured MCP server that exposes Home Assistant's own tools. */
-const HOME_ASSISTANT_MCP_SERVER = 'homeassistant';
-
 function preloadMcpServers(servers: Options['mcpServers']): Options['mcpServers'] {
   if (servers === undefined) {
     return undefined;
@@ -264,26 +261,13 @@ function preloadMcpServers(servers: Options['mcpServers']): Options['mcpServers'
   );
 }
 
-/**
- * Scopes the configured MCP servers to one session's surface. The Home
- * Assistant server is attached only to home-assistant sessions, always loaded
- * so its tools exist at turn one. Voice preloads the remaining servers; every
- * other server is passed exactly as configured.
- */
-function sessionMcpServers(
-  servers: Options['mcpServers'],
-  surface: string | undefined,
-  preloadRest: boolean,
-): Options['mcpServers'] {
-  if (servers === undefined) {
-    return undefined;
-  }
-  const { [HOME_ASSISTANT_MCP_SERVER]: homeAssistant, ...others } = servers;
-  const scoped = preloadRest ? preloadMcpServers(others) : others;
-  if (homeAssistant === undefined || surface !== HOUSEHOLD_SURFACE) {
-    return scoped;
-  }
-  return { ...scoped, ...preloadMcpServers({ [HOME_ASSISTANT_MCP_SERVER]: homeAssistant }) };
+// HA supplies reference data only. Its generic intents could cancel timers
+// on other speakers or operate a cover outside the phone approval flow.
+function sessionMcpServers(servers: Options['mcpServers'], preload: boolean): Options['mcpServers'] {
+  if (!servers) return undefined;
+  const scoped = { ...servers };
+  delete scoped.homeassistant;
+  return preload ? preloadMcpServers(scoped) : scoped;
 }
 
 /**
@@ -368,7 +352,7 @@ function fileGuardHook(
 const PHONE_TOOLS = new Set([
   ...HOUSE_TOOLS,
   'ToolSearch', 'mcp__mentat__end_conversation', 'mcp__mentat__set_voice_mode',
-  'mcp__mentat__set_alarm', 'mcp__mentat__set_timer', 'mcp__mentat__find_places',
+  'mcp__mentat__set_alarm', 'mcp__mentat__find_places',
   'mcp__mentat__navigate_to', 'mcp__mentat__dial', 'mcp__mentat__send_sms',
   'mcp__mentat__list_conversations', 'mcp__mentat__read_conversation',
   'mcp__mentat__search_messages', 'mcp__mentat__open_on_phone', 'mcp__mentat__memory_read',
@@ -425,9 +409,13 @@ export function buildOptions(
   const voiceGateway = spawnMeta?.surface === 'voice' ? config.voiceGateway : undefined;
   const mcpServers = sessionMcpServers(
     config.mcpServers,
-    spawnMeta?.surface,
     voiceGateway !== undefined,
   );
+  const managed = spawnMeta?.surface === 'voice' && !!mcpServers?.house;
+  const legacyTimer = 'mcp__mentat__set_timer';
+  const disallowedTools = effectiveDisallowedTools(config);
+  const unavailable = (name: string) => (managed && name === legacyTimer) ||
+    (config.limitedPhone && !PHONE_TOOLS.has(name));
   const surfaceLine = surfaceContextLine(spawnMeta);
   const env = buildChildEnv(process.env, config.extraEnv ?? [], voiceGateway);
   if (spawnMeta?.surface === 'voice' && config.model === OPUS_MODEL) {
@@ -446,7 +434,7 @@ export function buildOptions(
     includePartialMessages: true,
     pathToClaudeCodeExecutable: config.bin,
     env,
-    disallowedTools: effectiveDisallowedTools(config),
+    disallowedTools: managed ? [...disallowedTools, legacyTimer] : disallowedTools,
     ...(config.model !== undefined && { model: config.model }),
     ...(config.effort !== undefined && { effort: config.effort }),
     ...(systemPrompt !== undefined && { systemPrompt }),
@@ -465,7 +453,7 @@ export function buildOptions(
             const context = getContext();
             const denial = context === null
               ? 'No active turn'
-              : config.limitedPhone && !PHONE_TOOLS.has(input.tool_name)
+              : unavailable(input.tool_name)
                 ? 'Tool unavailable on this phone'
                 : householdDenial(context.meta.surface, input.tool_name);
             if (denial === undefined) return Promise.resolve({});
@@ -519,7 +507,7 @@ export function buildOptions(
       const context = getContext();
       const inactive = { behavior: 'deny' as const, message: 'No active turn' };
       if (context === null) return inactive;
-      if (config.limitedPhone && !PHONE_TOOLS.has(toolName)) {
+      if (unavailable(toolName)) {
         return { behavior: 'deny', message: 'Tool unavailable on this phone' };
       }
       const call =
@@ -1217,6 +1205,7 @@ export class ClaudeCode implements Backend {
           // may already have acted on the prompt. Only ordinary sessions
           // retry once with resume. Household dispatches must never replay.
           if (messagesRead === 0 && !retried && !turn.voiceInput && !session.topic &&
+              turn.meta?.surface !== 'voice' && turn.meta?.surface !== HOUSEHOLD_SURFACE &&
               !sessionId.startsWith('ha-') && !isReservedHouseSession(sessionId)) {
             this.logger.warn('claudecode: child died between turns, respawning', {
               session_id: sessionId,
@@ -1682,13 +1671,14 @@ export class ClaudeCode implements Backend {
     // The current question is unknown at prestart. Never attach a directory
     // of unrelated memories to the system prompt, even during a respawn.
     const ha = this.config.mcpServers?.[HA_SERVER_NAME];
-    if (!topic && (call || turn.meta?.surface === HOUSEHOLD_SURFACE) &&
-        ha?.type === 'http' && ha.url === HA_API + 'mcp') {
-      config.mcpServers = { ...config.mcpServers, house: houseTools(context, this.config.devices, this.httpFetch) };
+    const localHA = ha?.type === 'http' && ha.url === HA_API + 'mcp';
+    if (!topic && (call || (localHA && turn.meta?.surface === HOUSEHOLD_SURFACE))) {
+      const house = houseTools(context, this.config.devices, this.httpFetch, localHA);
+      config.mcpServers = { ...config.mcpServers, house };
       const music = call && !call.device.wakeOnly ? ' Use ' + call.device.owner + ' for a request for my playlist.' : '';
       config.systemPrompt = [config.systemPrompt, HOUSE_GUIDANCE + music].filter(Boolean).join('\n\n');
     }
-    const haPrompt = await this.haPromptFor(turn);
+    const haPrompt = localHA ? undefined : await this.haPromptFor(turn);
     const toolUses = new ToolUseOrder();
     const options = buildOptions(
       config,

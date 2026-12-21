@@ -68,11 +68,11 @@ it('checks both SDK permission paths during a limited phone turn', async () => {
     tool_name, tool_input: {}, tool_use_id: 'check',
   }, 'check', { signal });
   for (const name of ['Read', 'Bash', 'mcp__mentat__memory_lookup', 'mcp__mentat__memory_save',
-    'mcp__shimmer__calendar', 'mcp__homeassistant__lights']) {
+    'mcp__shimmer__calendar', 'mcp__homeassistant__lights', 'mcp__mentat__set_timer']) {
     await expect(options.canUseTool(name, {}, { signal, toolUseID: 'check' })).resolves.toMatchObject({ behavior: 'deny' });
     expect(await invoke(name)).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
   }
-  for (const name of ['mcp__mentat__memory_read', 'mcp__mentat__set_timer', 'mcp__mentat__end_conversation']) {
+  for (const name of ['mcp__mentat__memory_read', 'mcp__house__manage_timer', 'mcp__mentat__end_conversation']) {
     expect(await invoke(name)).toEqual({});
     await expect(options.canUseTool(name, {}, { signal, toolUseID: 'check' })).resolves.toMatchObject({ behavior: 'allow' });
   }
@@ -149,14 +149,14 @@ it('selects one listener, binds a single call and routes its tools only to the w
     const trusted = { 'x-mentat-worker': worker };
     expect((await post('voice/identity', { session_id }, auth('2'))).status).toBe(403);
     expect(await (await post('voice/identity', { session_id }, trusted)).json()).toEqual({ owner: 'justin', wake: true });
-    const turn = { session_id, text: 'Set a timer', meta: { surface: 'voice', user: 'josh' } };
+    const turn = { session_id, text: 'Set a timer', meta: { turn_id: 'a'.repeat(32), surface: 'voice', user: 'josh' } };
     expect((await post('conversation', turn, auth('2'))).status).toBe(403);
     expect((await post('conversation', turn, trusted)).status).toBe(200);
     expect(optionsSeen).toHaveLength(1);
     expect(optionsSeen[0]?.systemPrompt).toContain('Justin');
     expect(optionsSeen[0]?.systemPrompt).not.toContain('canary');
     expect(optionsSeen[0]?.persistSession).toBe(false);
-    expect(Object.keys(optionsSeen[0]?.mcpServers ?? {})).toEqual(['mentat']);
+    expect(Object.keys(optionsSeen[0]?.mcpServers ?? {})).toEqual(['mentat', 'house']);
     const headers = { 'x-mentat-route': bound.route };
     expect(optionsSeen[0]?.mcpServers?.mentat).toMatchObject({ headers });
     const stream = async (digit: string) => fetch(base + '/v1/phone/commands',

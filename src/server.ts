@@ -323,7 +323,11 @@ async function handleConversation(
     if (!hub.worker(req) || !call || parsed.meta?.surface !== 'voice') {
       fail(res, 403, 'unregistered voice turn'); return;
     }
-    if (parsed.voiceInput && !hub.devices.claimTurn(parsed.sessionId, parsed.voiceInput.id)) {
+    const turnId = parsed.meta.turn_id ?? parsed.voiceInput?.id;
+    if (!turnId || !/^[a-f0-9]{32}$/.test(turnId) || (parsed.voiceInput && parsed.voiceInput.id !== turnId)) {
+      fail(res, 400, 'invalid voice turn id'); return;
+    }
+    if (!hub.devices.claimTurn(parsed.sessionId, turnId)) {
       fail(res, 409, 'voice turn unavailable'); return;
     }
     parsed.meta.user = call.device.owner;

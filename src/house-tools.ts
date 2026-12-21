@@ -87,9 +87,25 @@ async function post(fetch: FetchLike, path: string, input: object, signal?: Abor
   return text(result.detail, !result.ok);
 }
 
+const timerFailure = z.object({
+  error: z.enum(['expired', 'timer limit reached', 'too many timer requests', 'not found',
+    'ambiguous', 'duration out of range', 'exact alarm permission required', 'alarm volume is muted']),
+  timers: z.array(z.object({ id: label, label: label.optional(),
+    remainingSeconds: z.number().int().min(0).max(86400) })).max(16),
+});
+
+function deviceTimerFailure(error: unknown) {
+  if (!(error instanceof Error)) throw error;
+  if (['device locked', 'timer not uniquely identified', 'invalid total duration'].includes(error.message)) {
+    return text(error.message, true);
+  }
+  // Only surface a known rejection, never raw transport errors.
+  return text(timerFailure.parse(JSON.parse(error.message)), true);
+}
+
 // A prepared session has no authority. Resolve identity for each call from
 // the active turn and never accept a device, room ID, URL or service from speech.
-export function houseTools(context: Active, devices: DeviceRegistry | undefined, fetch: FetchLike) {
+export function houseTools(context: Active, devices: DeviceRegistry | undefined, fetch: FetchLike, localHA = true) {
   const writes = new WeakMap<TurnContext, Set<string>>();
   type Call = NonNullable<ReturnType<DeviceRegistry['call']>>;
   const inactive = () => context.revoked === true || context.signal?.aborted === true;
@@ -114,7 +130,7 @@ export function houseTools(context: Active, devices: DeviceRegistry | undefined,
     }
     return text('Outcome unknown. Do not retry or claim success.', true);
   }
-  return createSdkMcpServer({ name: 'house', tools: [
+  const home = localHA ? [
     tool('home_devices', 'List exposed lights, fans, media players, thermostats and environmental sensors. Rows: id, name, state, unit, brightness (0-255), volume (0-1), thermostat target. Use exact IDs from a single domain. Brightness and volume are percentages. Temperature uses house units.',
       { action: z.enum(['list', 'on', 'off', 'brightness', 'temperature', 'volume', 'pause', 'resume', 'next', 'previous', 'mute', 'unmute', 'speed']),
         entities: z.array(z.string().regex(/^(?:light|fan|climate|media_player)\.[a-z0-9_]+$/)).min(1).max(32).optional(),
@@ -133,6 +149,8 @@ export function houseTools(context: Active, devices: DeviceRegistry | undefined,
         return invoke(args.action === 'status' ? undefined : JSON.stringify(parsed.data),
           () => post(fetch, 'mentat/entertainment', parsed.data, context.signal));
       }),
+  ] : [];
+  return createSdkMcpServer({ name: 'house', tools: [...home,
     tool('manage_timer', 'Timers on this device. Start with seconds and optional label. List to get IDs. Update remaining seconds or add signed deltaSeconds. Cancel or update by ID or label.',
       timer, args => {
         const { operation, id, label, seconds, deltaSeconds } = args;
@@ -147,8 +165,8 @@ export function houseTools(context: Active, devices: DeviceRegistry | undefined,
             const outcome = await devices.bridge(call.device.id).dispatch({
               kind: 'manage_timer', operation, ...(id && { id }), ...(label && { label }),
               ...(duration && { seconds }), ...(delta && { deltaSeconds }),
-            });
-            return text(outcome.detail);
+            }).then(outcome => text(outcome.detail), deviceTimerFailure);
+            return outcome;
           }
           const satellite = turn.meta.satellite ?? turn.meta.satellite_id;
           if (!satellite) return text('This conversation has no timer device.', true);

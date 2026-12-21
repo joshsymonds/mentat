@@ -51,6 +51,7 @@ it('routes only current registered speech across HTTP, HA, two phones and the mo
         for await (const message of prompt) {
           expect(options.mcpServers?.house).toMatchObject({ type: 'sdk', name: 'house' });
           expect(options.mcpServers?.homeassistant).toBeUndefined();
+          expect(options.disallowedTools).toContain('mcp__mentat__set_timer');
           prompts.push(JSON.stringify(message.message.content));
           yield { type: 'result', subtype: 'success', is_error: false, result: 'upstream',
             stop_reason: 'end_turn', session_id: 'synthetic', total_cost_usd: 0,
@@ -111,6 +112,10 @@ it('routes only current registered speech across HTTP, HA, two phones and the mo
     expect(recall).toHaveBeenLastCalledWith('What time is it in Paris?');
     // Spoofed owner in the request cannot opt a different phone into recording.
     expect(recorded).not.toHaveBeenCalled();
+    const plain = { session_id, meta: { ...meta, turn_id: id() }, text: 'switch to Apple TV' };
+    expect(await (await post(plain)).text()).toContain('upstream');
+    expect((await post(plain)).status).toBe(409);
+    expect((await post({ ...plain, meta })).status).toBe(400);
     const mine = await post({}, { authorization: 'Bearer ' + '1'.repeat(64) }, 'voice/token');
     const session = 'voice-' + (await mine.json() as { room: string }).room;
     for (const question of ['What time is it?', 'Describe Paris']) {

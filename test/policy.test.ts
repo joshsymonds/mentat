@@ -206,12 +206,14 @@ describe('turnPolicy', () => {
 describe('turnPolicy household allowlist', () => {
   const household = { sessionId: 'session', meta: { surface: 'home-assistant', user: 'josh' } };
   const allowedTools = [
-    'mcp__homeassistant__HassTurnOn',
+    'mcp__house__home_devices',
     'mcp__shimmer__web_search',
     'mcp__mentat__memory_read',
     'ToolSearch',
   ];
   const deniedTools = [
+    'mcp__homeassistant__HassTurnOn',
+    'mcp__homeassistant__intent__HassCancelAllTimers',
     'mcp__mentat__send_sms',
     'mcp__mentat__search_messages',
     'mcp__mentat__read_conversation',
