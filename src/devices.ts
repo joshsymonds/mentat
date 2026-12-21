@@ -36,7 +36,15 @@ function digest(value: string): string {
 class DeviceBridge extends PhoneBridge {
   #inFlight = 0;
 
+  private readonly timersOnly: boolean;
+
+  constructor(logger: Logger, timersOnly: boolean) {
+    super(logger);
+    this.timersOnly = timersOnly;
+  }
+
   override async dispatch(command: PhoneCommand): Promise<PhoneOutcome> {
+    if (this.timersOnly && command.kind !== 'manage_timer') throw new Error('desktop timer only');
     if (this.#inFlight >= MAX_PENDING_PER_PHONE) throw new Error('phone busy');
     this.#inFlight++;
     try {
@@ -81,7 +89,7 @@ export class DeviceRegistry {
       const wakeOnly = parsed.data.kind === 'phone' && parsed.data.wakeOnly;
       const device = Object.freeze({ id, kind, owner, ...(wakeOnly && { wakeOnly }) });
       this.#tokens.set(key, device);
-      if (kind === 'phone') this.#phones.set(id, { device, bridge: new DeviceBridge(logger) });
+      if (kind === 'phone') this.#phones.set(id, { device, bridge: new DeviceBridge(logger, Boolean(wakeOnly)) });
     }
   }
 

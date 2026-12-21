@@ -47,7 +47,8 @@ function setup(statePath?: string, { endFirstChild = false } = {}) {
       return {
         async *[Symbol.asyncIterator]() {
           for await (const input of prompt) {
-            inputs.push(input.message.content);
+            // Clock formatting and freshness have their own tests.
+            inputs.push(JSON.parse(JSON.stringify(input.message.content).replace(/\[Local time is [^\]]+\]\\n/g, '')) as unknown);
             if (endFirstChild && index === 1) return;
             yield { ...result, session_id: `child-${String(index)}` };
           }
@@ -167,10 +168,10 @@ it('never replays an uncertain household dispatch', async () => {
   expect(children.map(child => child.inputs)).toEqual([original, prompts('[spoken in: Kitchen]\nLights off')]);
 });
 
-it('ordinary HA retains one retry after an empty child stream', async () => {
+it('ordinary HA never replays a potentially executed action after an empty child stream', async () => {
   const { backend, children } = setup(undefined, { endFirstChild: true });
-  await finish(backend.converse({ sessionId: 'ha-local', meta, text: 'ordinary' }));
-  expect(children.map(child => child.inputs)).toEqual([prompts('ordinary'), prompts('ordinary')]);
+  await expect(finish(backend.converse({ sessionId: 'ha-local', meta, text: 'ordinary' }))).rejects.toThrow('session ended mid-turn');
+  expect(children.map(child => child.inputs)).toEqual([prompts('ordinary')]);
 });
 
 it('internal household dispatch binds trusted context per turn', async () => {

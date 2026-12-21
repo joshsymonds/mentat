@@ -209,7 +209,12 @@ export function createHandler(
       });
       return;
     }
-    if (req.url === '/v1/phone/commands') {
+    const desktop = req.url === '/v1/desktop/timers' || req.url === '/v1/desktop/timer-results';
+    if (desktop ? !device?.wakeOnly : device?.wakeOnly && req.url?.startsWith('/v1/phone/')) {
+      fail(res, 403, 'wrong device channel');
+      return;
+    }
+    if (req.url === '/v1/phone/commands' || req.url === '/v1/desktop/timers') {
       if (req.method !== 'GET' || mcp === undefined) {
         fail(res, 404, 'not found');
         return;
@@ -227,7 +232,7 @@ export function createHandler(
       (hub && device ? hub.devices.bridge(device.id) : mcp.bridge).attach(res);
       return;
     }
-    if (req.url === '/v1/phone/results') {
+    if (req.url === '/v1/phone/results' || req.url === '/v1/desktop/timer-results') {
       if (req.method !== 'POST' || mcp === undefined) {
         fail(res, 404, 'not found');
         return;

@@ -38,7 +38,11 @@ export type PolicyFn = (
 const HOUSEHOLD_SURFACE = 'home-assistant';
 
 /** Exact tool names the household speaker may use; mcp__homeassistant__* is a prefix. */
+export const HOUSE_TOOLS = ['mcp__house__home_devices', 'mcp__house__entertainment', 'mcp__house__manage_timer',
+  'mcp__house__house_openings', 'mcp__house__request_garage_door'];
+
 const HOUSEHOLD_TOOLS = new Set<string>([
+  ...HOUSE_TOOLS,
   'mcp__shimmer__web_search',
   'mcp__mentat__memory_read',
   'ToolSearch',

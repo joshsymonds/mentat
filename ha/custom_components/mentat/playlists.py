@@ -6,18 +6,6 @@ import asyncio
 import re
 import unicodedata
 
-# Aliases apply only to the complete structured name of an unowned playlist.
-_RAINFOREST = r"(?:rain ?forest|jungle) (?:music|sounds|playlist|mix)"
-_OLIVE = re.compile(
-    rf"(?:the )?(?:oliv(?:e|ia)'?s {_RAINFOREST}|{_RAINFOREST} for oliv(?:e|ia))"
-)
-
-
-def is_olive(name: str) -> bool:
-    title = " ".join(name.casefold().replace("’", "'").split())
-    return _OLIVE.fullmatch(title) is not None
-
-
 def _normalize(title):
     # Keep the entire title. Never choose a substring or a top search hit.
     return "".join(c for c in unicodedata.normalize("NFKD", title.casefold()) if c.isalnum())

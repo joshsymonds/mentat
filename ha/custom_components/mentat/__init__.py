@@ -16,9 +16,10 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     # Our required conversation integration itself requires HTTP in pinned HA.
     if hass.http is None:
         raise RuntimeError("Mentat tools require Home Assistant HTTP")
-    phone = await async_import_module(hass, f"{__name__}.phone_intent")
+    tools = await async_import_module(hass, f"{__name__}.home_tools")
     entertainment = await async_import_module(hass, f"{__name__}.entertainment")
-    hass.http.register_view(phone.PhoneIntentView())
+    hass.http.register_view(tools.RoomTimerView())
+    hass.http.register_view(tools.HomeDevicesView())
     hass.http.register_view(entertainment.EntertainmentView())
     return True
 

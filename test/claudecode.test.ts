@@ -1068,7 +1068,7 @@ describe('ClaudeCode turns', () => {
     ]) await collect(await backend.converse({ sessionId, text, meta: context }));
     expect(fake.calls).toBe(1);
     expect(fake.optionsSeen[0]?.systemPrompt).not.toContain('snapshot');
-    const clock = JSON.stringify(fake.inputs[0]?.message.content).match(/\[Local time is [^\]]+\]/)?.[0];
+    const clock = /\[Local time is [^\]]+\]/.exec(JSON.stringify(fake.inputs[0]?.message.content))?.[0];
     expect(clock).toBeTruthy();
     expect(fake.inputs.map(input => input.message.content)).toEqual([
       [{ type: 'text', text: '[spoken in: Den]\n[Room snapshot for this turn only. Lights on among recent reports: 0 of 2. No playback reported. Verify before acting.]\n' + String(clock) + '\nHow about here?' }],

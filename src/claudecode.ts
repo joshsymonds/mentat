@@ -22,7 +22,8 @@ import { shouldDenyFileTool } from './file-guard.ts';
 import { fetchHaPrompt, HA_PROMPT_TIMEOUT_MS } from './haprompt.ts';
 import { houseDispatch, housePrestart, houseTurn, type HouseAdmission, isReservedHouseSession, selectsHouseSession, type HouseDispatch } from './house-session.ts';
 import type { Logger } from './log.ts';
-import { householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
+import { HA_API, HOUSE_GUIDANCE, houseTools } from './house-tools.ts';
+import { HOUSE_TOOLS, householdDenial, type CallContext, type PolicyFn, type TurnContext } from './policy.ts';
 import { appendIfFits, MESSAGE_BYTES, RECALL_BYTES, SESSION_RECALL_BYTES, SYSTEM_BYTES } from './prompt-budget.ts';
 import { monotonicClock, TurnTiming } from './timing.ts';
 import { TurnHistory } from './turn-history.ts';
@@ -365,6 +366,7 @@ function fileGuardHook(
 // Registered guest calls and hands-free sessions cannot use the owner's
 // account tools or edit memory. Android checks the lock again on the phone.
 const PHONE_TOOLS = new Set([
+  ...HOUSE_TOOLS,
   'ToolSearch', 'mcp__mentat__end_conversation', 'mcp__mentat__set_voice_mode',
   'mcp__mentat__set_alarm', 'mcp__mentat__set_timer', 'mcp__mentat__find_places',
   'mcp__mentat__navigate_to', 'mcp__mentat__dial', 'mcp__mentat__send_sms',
@@ -1679,6 +1681,13 @@ export class ClaudeCode implements Backend {
     };
     // The current question is unknown at prestart. Never attach a directory
     // of unrelated memories to the system prompt, even during a respawn.
+    const ha = this.config.mcpServers?.[HA_SERVER_NAME];
+    if (!topic && (call || turn.meta?.surface === HOUSEHOLD_SURFACE) &&
+        ha?.type === 'http' && ha.url === HA_API + 'mcp') {
+      config.mcpServers = { ...config.mcpServers, house: houseTools(context, this.config.devices, this.httpFetch) };
+      const music = call && !call.device.wakeOnly ? ' Use ' + call.device.owner + ' for a request for my playlist.' : '';
+      config.systemPrompt = [config.systemPrompt, HOUSE_GUIDANCE + music].filter(Boolean).join('\n\n');
+    }
     const haPrompt = await this.haPromptFor(turn);
     const toolUses = new ToolUseOrder();
     const options = buildOptions(

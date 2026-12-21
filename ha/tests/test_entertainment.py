@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from test_phone_intent import (
+from tool_fakes import (
     BadRequest, Forbidden, Request, TooLarge, Unavailable, UnsupportedMediaType, entertainment,
 )
 
@@ -133,9 +133,8 @@ class EntertainmentTest(unittest.IsolatedAsyncioTestCase):
             result = await self.post({"action": "volume", **fields})
             self.assertIn("request", result["detail"].lower())
             self.dispatched("script", "living_room_volume", fields)
-        for name, target in [("Olive's Rainforest Music", "living room"),
-                             ("Olive’s jungle sounds", "whole house"),
-                             ("rain forest sounds for Olivia", "whole house")]:
+        for target in ["living room", "whole house"]:
+            name = "Olive's Rainforest Music"
             self.assertTrue((await self.post(PLAY | dict(name=name, target=target)))["ok"])
             self.dispatched("script", "olive_rainforest", {"room_only": target == "living room"})
         self.listing.assert_not_awaited()

@@ -57,6 +57,7 @@ export function loadPhones(env: NodeJS.ProcessEnv, logger: Logger): PhoneHub | u
 // trusted local chat, worker and MCP clients that never present a phone key.
 const phonePaths = new Set([
   'POST /v1/wake/verify', 'POST /v1/voice/token',
+  'GET /v1/desktop/timers', 'POST /v1/desktop/timer-results',
   'GET /v1/phone/commands', 'POST /v1/phone/results',
 ]);
 
@@ -67,7 +68,8 @@ export function phoneIngress(hub: PhoneHub, handler: RequestListener): RequestLi
       return;
     }
     const device = hub.devices.authenticate(req.headers.authorization);
-    if (device?.kind !== 'phone' || (device.wakeOnly && req.url !== '/v1/wake/verify' &&
+    const timer = req.url === '/v1/desktop/timers' || req.url === '/v1/desktop/timer-results';
+    if (device?.kind !== 'phone' || (timer && !device.wakeOnly) || (device.wakeOnly && !timer && req.url !== '/v1/wake/verify' &&
         (req.url !== '/v1/voice/token' || !req.headers['x-mentat-wake']))) {
       res.writeHead(403).end();
       return;

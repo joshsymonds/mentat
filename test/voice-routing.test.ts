@@ -46,9 +46,11 @@ it('routes only current registered speech across HTTP, HA, two phones and the mo
     memory: { index: () => Promise.resolve(''), recall },
     voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'test-only' }, fetch: home,
     mcpServers: { mentat: { type: 'http', url: 'http://localhost/mcp' }, homeassistant: ha },
-    queryFn: ({ prompt }) => ({
+    queryFn: ({ prompt, options }) => ({
       async *[Symbol.asyncIterator]() {
         for await (const message of prompt) {
+          expect(options.mcpServers?.house).toMatchObject({ type: 'sdk', name: 'house' });
+          expect(options.mcpServers?.homeassistant).toBeUndefined();
           prompts.push(JSON.stringify(message.message.content));
           yield { type: 'result', subtype: 'success', is_error: false, result: 'upstream',
             stop_reason: 'end_turn', session_id: 'synthetic', total_cost_usd: 0,

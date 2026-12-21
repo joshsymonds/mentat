@@ -14,7 +14,7 @@ from homeassistant.helpers import network
 
 from . import playlists
 from .const import DOMAIN
-from .phone_intent import _CONTROL, _loopback, _unique_object
+from .tool_http import _CONTROL, _loopback, _unique_object
 
 if TYPE_CHECKING:
     from homeassistant.auth.models import User
@@ -138,7 +138,7 @@ async def _handle(hass: HomeAssistant, user: User, data: dict) -> dict:
         if error := _player_error(hass, user, player):
             return _result(False, error)
         owner = data.get("owner")
-        if owner is None and playlists.is_olive(data["name"]):
+        if owner is None and data["name"] == "Olive's Rainforest Music":
             service = "olive_rainforest"
             fields = {"room_only": data["target"] == "living room"}
         else:
