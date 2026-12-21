@@ -17,7 +17,7 @@ from evals.scenarios import SCENARIOS
 RUNS_REQUIRED = 10
 EXPECTED_MODELS = {
     "sol": "chatgpt/sol-fast",
-    "opus": "claude-opus-5-5",
+    "opus": "claude-opus-5-6",
     "sonnet": "claude-sonnet-5-5",
 }
 SCENARIO_TURN_COUNTS = {scenario.name: len(scenario.turns) for scenario in SCENARIOS}
@@ -72,7 +72,7 @@ def _string_failures(value: Any, label: str) -> list[str]:
 def _model_matches(requested_model: str, observed_model: Any) -> bool:
     if requested_model == "chatgpt/sol-fast":
         return observed_model in (requested_model, "gpt-6-sol")
-    if requested_model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+    if requested_model in ("claude-opus-5-6", "claude-sonnet-5-5"):
         return (
             observed_model == requested_model
             or isinstance(observed_model, str)
@@ -103,12 +103,12 @@ def _model_call_failures(call: Any, requested_model: str, label: str) -> list[st
     if call.get("result_service_tier") != "standard":
         failures.append(f"{label}: result service tier is unproven or nonstandard")
 
-    if requested_model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+    if requested_model in ("claude-opus-5-6", "claude-sonnet-5-5"):
         if call.get("service_tier") != "standard":
             failures.append(f"{label}: message service tier is unproven or nonstandard")
         if call.get("speed") != "standard":
             failures.append(f"{label}: speed is unproven or nonstandard")
-        if requested_model == "claude-opus-5-5" and call.get("fast_mode_state") != "off":
+        if requested_model == "claude-opus-5-6" and call.get("fast_mode_state") != "off":
             failures.append(f"{label}: fast mode is unproven or enabled")
         if (
             requested_model == "claude-sonnet-5-5"

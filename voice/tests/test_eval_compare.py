@@ -13,7 +13,7 @@ from evals.scenarios import SCENARIOS
 
 ROOT = Path(__file__).resolve().parents[2]
 SOL_MODEL = "chatgpt/sol-fast"
-OPUS_MODEL = "claude-opus-5-5"
+OPUS_MODEL = "claude-opus-5-6"
 SONNET_MODEL = "claude-sonnet-5-5"
 
 
@@ -195,7 +195,7 @@ class CompareTests(unittest.TestCase):
 
     def test_wrong_report_model_and_unverified_turn_provenance_block_arm(self):
         sol = report([1.0] * 10)
-        sol["requested_model"] = "claude-opus-5-5"
+        sol["requested_model"] = "claude-opus-5-6"
         sol["cases"][0]["turns"][0]["model_provenance"] = {
             "requested_model": "chatgpt/sol-fast",
             "model_calls": [],

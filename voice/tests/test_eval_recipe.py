@@ -37,7 +37,7 @@ class EvalRecipeTests(unittest.TestCase):
     def test_eval_recipe_forwards_optional_concurrency_without_changing_old_arguments(self):
         default = self.dry_run("eval-voice")
         configured = self.dry_run("eval-voice", "2")
-        capped = self.dry_run("eval-voice", "2", "claude-opus-5-5", "4")
+        capped = self.dry_run("eval-voice", "2", "claude-opus-5-6", "4")
         quoted = self.dry_run(
             "eval-voice", "2", "chatgpt/sol-fast", "$(touch /tmp/not-run)"
         )
@@ -64,7 +64,7 @@ class EvalRecipeTests(unittest.TestCase):
     def test_eval_recipe_exports_supported_model_for_each_command_arm(self):
         default = self.dry_run("eval-voice")
         sol = self.dry_run("eval-voice", "2", "chatgpt/sol-fast")
-        opus = self.dry_run("eval-voice", "10", "claude-opus-5-5")
+        opus = self.dry_run("eval-voice", "10", "claude-opus-5-6")
 
         for result in (default, sol, opus):
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -77,7 +77,7 @@ class EvalRecipeTests(unittest.TestCase):
             self.output(sol),
         )
         self.assertIn(
-            "MENTAT_VOICE_MODEL='claude-opus-5-5' python3 -m voice.evals.runner eval --live --runs '10'",
+            "MENTAT_VOICE_MODEL='claude-opus-5-6' python3 -m voice.evals.runner eval --live --runs '10'",
             self.output(opus),
         )
         self.assertNotIn("fast-mode", self.output(opus))

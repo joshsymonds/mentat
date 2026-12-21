@@ -15,7 +15,7 @@ it('requires explicit opt-in and known selectors', () => {
     { model: 'chatgpt/astra', effort: 'low' },
   ]);
   expect(Object.values(models)).toEqual([
-    { model: 'claude-opus-5-5' }, { model: 'chatgpt/astra', effort: 'low' },
+    { model: 'claude-opus-5-6' }, { model: 'chatgpt/astra', effort: 'low' },
     { model: 'chatgpt/astra', effort: 'medium' }, { model: 'chatgpt/sol-fast' },
   ]);
 });

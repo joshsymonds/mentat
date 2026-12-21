@@ -513,7 +513,7 @@ describe('buildOptions isolation invariants', () => {
     const withVoiceModel = buildOptions(
       makeConfig({
         model: 'daemon-model',
-        voiceModel: 'claude-opus-5-5',
+        voiceModel: 'claude-opus-5-6',
         voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'fixture-caller-key' },
       }),
       () => context,
@@ -805,13 +805,13 @@ describe('ClaudeCode turns', () => {
     const prestarted = new ClaudeCode(
       makeConfig({
         model: 'daemon-default',
-        voiceModel: 'claude-opus-5-5',
+        voiceModel: 'claude-opus-5-6',
         queryFn: prestartFake.fn,
         voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'fixture-caller-key' },
       }),
     );
     await prestarted.prestartVoiceSession('voice-prestart');
-    expect(prestartFake.optionsSeen[0]?.model).toBe('claude-opus-5-5');
+    expect(prestartFake.optionsSeen[0]?.model).toBe('claude-opus-5-6');
     expect(prestartFake.optionsSeen[0]?.env).toMatchObject({
       CLAUDE_CODE_DISABLE_FAST_MODE: '1',
     });
@@ -820,7 +820,7 @@ describe('ClaudeCode turns', () => {
     const voice = new ClaudeCode(
       makeConfig({
         model: 'daemon-default',
-        voiceModel: 'claude-opus-5-5',
+        voiceModel: 'claude-opus-5-6',
         queryFn: voiceFake.fn,
         voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'fixture-caller-key' },
       }),
@@ -833,7 +833,7 @@ describe('ClaudeCode turns', () => {
         model: 'chatgpt/sol-fast',
       }),
     );
-    expect(voiceFake.optionsSeen[0]?.model).toBe('claude-opus-5-5');
+    expect(voiceFake.optionsSeen[0]?.model).toBe('claude-opus-5-6');
     expect(voiceFake.optionsSeen[0]?.env).toMatchObject({
       CLAUDE_CODE_DISABLE_FAST_MODE: '1',
     });
@@ -861,7 +861,7 @@ describe('ClaudeCode turns', () => {
     const nonvoice = new ClaudeCode(
       makeConfig({
         model: 'daemon-default',
-        voiceModel: 'claude-opus-5-5',
+        voiceModel: 'claude-opus-5-6',
         queryFn: nonvoiceFake.fn,
         voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'fixture-caller-key' },
       }),
@@ -883,7 +883,7 @@ describe('ClaudeCode turns', () => {
     const backend = new ClaudeCode(
       makeConfig({
         model: 'daemon-model',
-        voiceModel: 'claude-opus-5-5',
+        voiceModel: 'claude-opus-5-6',
         queryFn: fake.fn,
         voiceGateway: { url: 'http://127.0.0.1:4100', callerKey: 'fixture-caller-key' },
       }),

@@ -225,7 +225,7 @@ function effectiveDisallowedTools(config: ClaudeCodeConfig): string[] {
 const SURFACE_SHAPE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const USER_SHAPE = /^[a-zA-Z0-9][a-zA-Z0-9_@.-]{0,63}$/;
 const DEFAULT_VOICE_MODEL = 'chatgpt/sol-fast';
-const OPUS_MODEL = 'claude-opus-5-5';
+const STANDARD_OPUS_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5-6']);
 /** The shared household speaker; its turns feed a transcript write-up, not a fork. */
 const HOUSEHOLD_SURFACE = 'home-assistant';
 /** The configured MCP server whose prompt a household session carries. */
@@ -418,7 +418,7 @@ export function buildOptions(
     (config.limitedPhone && !PHONE_TOOLS.has(name));
   const surfaceLine = surfaceContextLine(spawnMeta);
   const env = buildChildEnv(process.env, config.extraEnv ?? [], voiceGateway);
-  if (spawnMeta?.surface === 'voice' && config.model === OPUS_MODEL) {
+  if (spawnMeta?.surface === 'voice' && config.model !== undefined && STANDARD_OPUS_MODELS.has(config.model)) {
     env.CLAUDE_CODE_DISABLE_FAST_MODE = '1';
   }
   let systemPrompt = config.systemPrompt;

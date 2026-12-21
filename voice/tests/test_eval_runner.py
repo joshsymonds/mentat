@@ -8563,7 +8563,7 @@ class LocalEvalCliTests(unittest.TestCase):
                     "room_deleted": 13.0 if scenario.room_close_after == index else None,
                     "model_calls": [{
                         "id": f"synthetic-{index}",
-                        "model": "claude-opus-5-5",
+                        "model": "claude-opus-5-6",
                         "service_tier": "standard",
                         "result_service_tier": "standard",
                         "speed": "standard",
@@ -8578,7 +8578,7 @@ class LocalEvalCliTests(unittest.TestCase):
             return observation
 
         output = []
-        with patch.dict(os.environ, {"MENTAT_VOICE_MODEL": "claude-opus-5-5"}), patch.object(
+        with patch.dict(os.environ, {"MENTAT_VOICE_MODEL": "claude-opus-5-6"}), patch.object(
             runner, "DevStack", side_effect=dev_stack, create=True
         ), patch.object(
             runner, "observe_scenario", side_effect=observe
@@ -8784,7 +8784,7 @@ class LocalEvalCliTests(unittest.TestCase):
             }
 
         output = []
-        with patch.dict(os.environ, {"MENTAT_VOICE_MODEL": "claude-opus-5-5"}), patch.object(
+        with patch.dict(os.environ, {"MENTAT_VOICE_MODEL": "claude-opus-5-6"}), patch.object(
             runner, "SCENARIOS", [scenario]
         ), patch.object(
             runner, "DevStack", side_effect=dev_stack, create=True
@@ -9179,7 +9179,7 @@ class LocalEvalCliTests(unittest.TestCase):
                         "type": "message_start",
                         "message": {
                             "id": f"msg-{index}",
-                            "model": "claude-opus-5-5",
+                            "model": "claude-opus-5-6",
                             "usage": {"service_tier": "standard"},
                         },
                     },
@@ -9332,7 +9332,7 @@ class LocalEvalCliTests(unittest.TestCase):
         observations = (
             ({
                 "id": "msg-ok",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-5-6",
                 "service_tier": "standard",
                 "result_service_tier": "standard",
                 "speed": "standard",
@@ -9340,7 +9340,7 @@ class LocalEvalCliTests(unittest.TestCase):
             }, True),
             ({
                 "id": "msg-unproven",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-5-6",
                 "service_tier": "standard",
                 "result_service_tier": "standard",
                 "fast_mode_state": "off",
@@ -9358,7 +9358,7 @@ class LocalEvalCliTests(unittest.TestCase):
             with self.subTest(call=call):
                 output = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"MENTAT_VOICE_MODEL": "claude-opus-5-5"}),
+                    patch.dict(os.environ, {"MENTAT_VOICE_MODEL": "claude-opus-5-6"}),
                     patch.object(runner, "SCENARIOS", [scenario]),
                     patch.object(runner, "DevStack", return_value=Stack()),
                     patch.object(runner, "observe_scenario", return_value={
@@ -9370,11 +9370,11 @@ class LocalEvalCliTests(unittest.TestCase):
                     result = runner.main(["eval", "--live", "--runs", "1"])
 
                 report = json.loads(output.getvalue())
-                self.assertEqual(report["requested_model"], "claude-opus-5-5")
+                self.assertEqual(report["requested_model"], "claude-opus-5-6")
                 self.assertEqual(report["passed"], expected_pass)
                 self.assertEqual(result, 0 if expected_pass else 1)
                 provenance = report["cases"][0]["turns"][0]["model_provenance"]
-                self.assertEqual(provenance["requested_model"], "claude-opus-5-5")
+                self.assertEqual(provenance["requested_model"], "claude-opus-5-6")
                 self.assertEqual(provenance["model_calls"][0]["observed_model"], call.get("model"))
                 self.assertEqual(provenance["model_calls"][0]["speed"], call.get("speed"))
                 if call.get("model") is None:
@@ -9386,7 +9386,13 @@ class LocalEvalCliTests(unittest.TestCase):
                 self.assertEqual(extra["observed_model"], call.get("model"))
 
     def test_model_provenance_report_fails_mismatched_or_unproven_requests(self):
-        requested = "claude-opus-5-5"
+        requested = "claude-opus-5-6"
+        previous = runner._model_call_provenance({
+            "id": "msg-previous", "model": "claude-opus-5-5",
+            "service_tier": "standard", "result_service_tier": "standard",
+            "speed": "standard", "fast_mode_state": "off",
+        }, requested)
+        self.assertIn("observed claude-opus-5-5", " ".join(previous["failures"]))
         wrong_model = runner._model_call_provenance({
             "id": "msg-wrong",
             "model": "claude-sonnet-5",
@@ -9397,14 +9403,14 @@ class LocalEvalCliTests(unittest.TestCase):
         }, requested)
         unproven_speed = runner._model_call_provenance({
             "id": "msg-unknown",
-            "model": "claude-opus-5-5",
+            "model": "claude-opus-5-6",
             "service_tier": "standard",
             "result_service_tier": "standard",
             "fast_mode_state": "off",
         }, requested)
         fast_mode = runner._model_call_provenance({
             "id": "msg-fast",
-            "model": "claude-opus-5-5",
+            "model": "claude-opus-5-6",
             "service_tier": "standard",
             "speed": "fast",
             "result_service_tier": "standard",
@@ -9412,7 +9418,7 @@ class LocalEvalCliTests(unittest.TestCase):
         }, requested)
         priority_tier = runner._model_call_provenance({
             "id": "msg-priority",
-            "model": "claude-opus-5-5",
+            "model": "claude-opus-5-6",
             "service_tier": "priority",
             "speed": "standard",
             "result_service_tier": "priority",
@@ -9425,7 +9431,7 @@ class LocalEvalCliTests(unittest.TestCase):
         self.assertIn("service tier", " ".join(priority_tier["failures"]))
         dated_alias = runner._model_call_provenance({
             "id": "msg-snapshot",
-            "model": "claude-opus-5-5-20260901",
+            "model": "claude-opus-5-6-20260901",
             "service_tier": "standard",
             "speed": "standard",
             "result_service_tier": "standard",
@@ -9435,7 +9441,7 @@ class LocalEvalCliTests(unittest.TestCase):
 
 
     def test_requested_model_comes_from_a_safe_configured_arm(self):
-        for model in ("chatgpt/sol-fast", "claude-opus-5-5", "claude-sonnet-5-5"):
+        for model in ("chatgpt/sol-fast", "claude-opus-5-6", "claude-sonnet-5-5"):
             with self.subTest(model=model), patch.dict(os.environ, {"MENTAT_VOICE_MODEL": model}):
                 self.assertEqual(runner._requested_voice_model(), model)
         for model in ("claude-opus-5", "claude-sonnet-5"):
@@ -9542,12 +9548,12 @@ class LocalEvalCliTests(unittest.TestCase):
         }, "chatgpt/sol-fast")
         opus_without_start_tier = runner._model_call_provenance({
             "id": "msg-opus",
-            "model": "claude-opus-5-5-20260901",
+            "model": "claude-opus-5-6-20260901",
             "service_tier": None,
             "result_service_tier": "standard",
             "speed": "standard",
             "fast_mode_state": "off",
-        }, "claude-opus-5-5")
+        }, "claude-opus-5-6")
 
         self.assertEqual(sol["failures"], [])
         self.assertIn("service tier", " ".join(opus_without_start_tier["failures"]))

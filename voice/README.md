@@ -366,10 +366,10 @@ the words of every committed input STT sidecar, in order, must match the
 scripted lines' words, so a misheard or duplicated first line, a missing or
 phantom sidecar fails the call, while a line the worker commits as two turns
 still passes. The observation records the sidecars as `caller_stt`. The R4/R5 command runs the four
-scenarios eight times on Opus 5.5:
+scenarios eight times on Opus 5.6:
 
 ```sh
-MENTAT_VOICE_MODEL=claude-opus-5-5 python3 -m voice.evals.runner eval --live --runs 8 \
+MENTAT_VOICE_MODEL=claude-opus-5-6 python3 -m voice.evals.runner eval --live --runs 8 \
   --scenario phone-first-line --scenario phone-first-line-slow-send \
   --scenario phone-first-line-long-send --scenario barge-in-long-reply
 ```

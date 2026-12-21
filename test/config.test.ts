@@ -33,9 +33,9 @@ describe('loadConfig', () => {
     const config = loadConfig({
       ...baseEnv,
       MENTAT_MODEL: 'global-model',
-      MENTAT_VOICE_MODEL: 'claude-opus-5-5',
+      MENTAT_VOICE_MODEL: 'claude-opus-5-6',
     });
-    expect(config.voiceModel).toBe('claude-opus-5-5');
+    expect(config.voiceModel).toBe('claude-opus-5-6');
     expect(config.model).toBe('global-model');
   });
 

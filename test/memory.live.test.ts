@@ -22,7 +22,7 @@ import type { Backend } from '../src/backend.ts';
 import type { PlacesDeps } from '../src/places.ts';
 
 const bin = process.env.MENTAT_CLAUDE_BIN;
-const models = ['claude-opus-5-5', 'claude-fable-5-1'] as const;
+const models = ['claude-opus-5-6', 'claude-fable-5-1'] as const;
 const unrelatedQuestions = [
   'What are three easy ways to keep a desk tidy?',
   'Suggest a quick lunch with chickpeas and spinach.',
@@ -274,7 +274,7 @@ describe('memory live evidence', () => {
   });
 
   it('uses the approved models and 20 distinct ordinary test questions', () => {
-    expect(models).toEqual(['claude-opus-5-5', 'claude-fable-5-1']);
+    expect(models).toEqual(['claude-opus-5-6', 'claude-fable-5-1']);
     expect(unrelatedQuestions).toHaveLength(20);
     expect(new Set(unrelatedQuestions).size).toBe(20);
   });

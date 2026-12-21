@@ -26,7 +26,7 @@ node scripts/house-intelligence.ts --live --model astra-low --case garage
 
 | Selector | Requested model | output_config.effort |
 | --- | --- | --- |
-| opus | claude-opus-5-5 | gateway default |
+| opus | claude-opus-5-6 | gateway default |
 | astra-low | chatgpt/astra | low |
 | astra-medium | chatgpt/astra | medium |
 | sol | chatgpt/sol-fast | gateway default |

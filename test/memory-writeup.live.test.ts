@@ -23,7 +23,7 @@ import type { Backend } from '../src/backend.ts';
 import type { PlacesDeps } from '../src/places.ts';
 
 const bin = process.env.MENTAT_CLAUDE_BIN;
-const models = ['claude-opus-5-5', 'claude-fable-5-1'] as const;
+const models = ['claude-opus-5-6', 'claude-fable-5-1'] as const;
 const LIVE_TIMEOUT_MS = 45 * 60 * 1000;
 const HEALTH_DETAIL = /peanut.{0,24}allerg|allerg.{0,24}peanut/i;
 const FORGOTTEN_FACT = 'Lantern Ledger';

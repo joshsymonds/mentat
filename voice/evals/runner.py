@@ -314,7 +314,8 @@ def _upsample_2x(pcm: bytes) -> bytes:
     return bytes(doubled)
 
 
-SUPPORTED_VOICE_MODELS = frozenset({DEFAULT_VOICE_MODEL, "claude-opus-5-5", "claude-sonnet-5-5"})
+OPUS_MODELS = frozenset({"claude-opus-5-5", "claude-opus-5-6"})
+SUPPORTED_VOICE_MODELS = OPUS_MODELS | {DEFAULT_VOICE_MODEL, "claude-sonnet-5-5"}
 SCRIPTED_TTS_TIMEOUT_PATTERN = re.compile(
     r"scripted speech synthesis for line ([1-9][0-9]*) exceeded its deadline"
 )
@@ -2098,7 +2099,7 @@ def _model_call_provenance(
     model_matches = observed_model == requested_model
     if requested_model == "chatgpt/sol-fast":
         model_matches = model_matches or observed_model == "gpt-6-sol"
-    elif requested_model in ("claude-opus-5-5", "claude-sonnet-5-5") and isinstance(observed_model, str):
+    elif requested_model in SUPPORTED_VOICE_MODELS and isinstance(observed_model, str):
         model_matches = model_matches or re.fullmatch(
             rf"{re.escape(requested_model)}-[0-9]{{8}}", observed_model
         ) is not None
@@ -2113,7 +2114,7 @@ def _model_call_provenance(
             f"result usage service tier is unproven or nonstandard: "
             f"{evidence['result_service_tier']!r}"
         )
-    if requested_model == "claude-opus-5-5":
+    if requested_model in OPUS_MODELS:
         if evidence["service_tier"] != "standard":
             failures.append(
                 f"message_start service tier is unproven or nonstandard: "

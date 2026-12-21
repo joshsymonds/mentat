@@ -7,7 +7,7 @@ import { cases, simulate, tools, type Call, type Scenario } from './house-scenar
 export { cases, simulate, type Call, type Scenario };
 
 export const models = {
-  opus: { model: 'claude-opus-5-5' },
+  opus: { model: 'claude-opus-5-6' },
   'astra-low': { model: 'chatgpt/astra', effort: 'low' },
   'astra-medium': { model: 'chatgpt/astra', effort: 'medium' },
   sol: { model: 'chatgpt/sol-fast' },

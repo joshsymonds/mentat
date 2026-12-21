@@ -1554,7 +1554,7 @@ sleep() { printf 'sleep\n' >> "$KILL_LOG"; }
                 return subprocess.CompletedProcess(args, 0, '{"turns":[]}\n', "")
             return subprocess.CompletedProcess(args, 0, "", "")
 
-        requested_model = "claude-opus-5-5"
+        requested_model = "claude-opus-5-6"
         with patch("voice.evals.dev_stack.subprocess.Popen", return_value=unittest.mock.Mock(poll=lambda: None)):
             with patch.dict(os.environ, {"MENTAT_VOICE_MODEL": requested_model}, clear=False):
                 with isolated_run(checkout=CHECKOUT, opt_in=True, run=run):
