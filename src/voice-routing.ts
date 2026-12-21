@@ -27,6 +27,7 @@ function householdRequest(question: string): boolean {
   // complete phrase and authorizes the requested destination.
   if (/^play\b/.test(words) && /\boliv(?:e|ia)(?:['’]?s)?\b/.test(words) &&
     /\b(?:rain ?forest|jungle) (?:music|sounds|mix|playlist)\b/.test(words)) return true;
+  if (/^play\b.*\bplaylist\b/.test(words)) return true;
   if (/^(?:play|pause|resume|stop|skip|next|previous)\b.+\b(?:in|on)\b/.test(words)) return true;
   return /^(?:set|change|make|is|are|what|which|how|tell me)\b/.test(words) &&
     /\b(?:lights?|lamps?|fans?|thermostats?|temperature|humidity|brightness|volume|music|speakers?|tv|heating|air conditioning)\b/.test(words);
@@ -101,7 +102,12 @@ export async function routeVoice(
         return { reply: await setPhoneTimer(seconds, devices.bridge(call.device.id), turn.signal) };
       }
       if (householdRequest(question)) {
-        const reply = await homeIntent(question, call.conversationId, ha, fetch, turn.signal);
+        // Resolve the first-person possessive only from the enrolled phone.
+        const request = call.device.kind === 'phone' && /\bplaylist\b/i.test(question)
+          ? question.replace(/^(\s*(?:(?:can|could|will|would) you )?(?:please )?play )my /i,
+            "$1" + call.device.owner + "'s ")
+          : question;
+        const reply = await homeIntent(request, call.conversationId, ha, fetch, turn.signal);
         if (reply) return { reply };
       }
     }

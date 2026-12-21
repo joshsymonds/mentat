@@ -152,6 +152,18 @@ it('routes only current registered speech across HTTP, HA, two phones and the mo
           question, conversation_id: hub.devices.call(caller)?.conversationId,
         }) }));
     }
+    for (const [caller, question, resolved] of [
+      [session, 'Play my workout playlist through the living room', "Play josh's workout playlist through the living room"],
+      [session_id, 'Play my playlist chill on Whole House', "Play justin's playlist chill on Whole House"],
+      [session, "Play Justin's chill playlist", "Play Justin's chill playlist"],
+    ] as const) {
+      home.mockClear().mockResolvedValueOnce(Response.json({ status: 'handled', speech: 'Playing your playlist.' }));
+      expect(await (await post({ ...turn(question), session_id: caller })).text()).toContain('Playing your playlist.');
+      expect(home).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8123/api/mentat/phone_intent',
+        expect.objectContaining({ body: JSON.stringify({
+          question: resolved, conversation_id: hub.devices.call(caller)?.conversationId,
+        }) }));
+    }
     home.mockClear();
     for (const words of ["Don't play Olive's jungle sounds through the living room",
       "Play Olive's jungle sounds through the living room and turn on the oven",
