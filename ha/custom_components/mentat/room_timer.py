@@ -1,9 +1,34 @@
 """Operate native timers on the satellite bound to this conversation."""
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import json
+from math import ceil
 
 
-async def timer_request(manager, device, data, context):
+@dataclass(frozen=True)
+class _Timer:
+    name: str | None
+    remaining: timedelta
+    active: bool
+
+
+def _timers(owner, legacy_device):
+    if legacy_device is not None:
+        return {
+            key: _Timer(timer.name, timedelta(seconds=timer.seconds_left), timer.is_active)
+            for key, timer in owner.timers.items()
+            if timer.device_id == legacy_device and not timer.conversation_command
+        }
+    # TimerStatus is a StrEnum. Finished and cancelled items stay in HA's archive.
+    now = datetime.now(timezone.utc)
+    return {
+        item.timer_id: _Timer(item.name, item.remaining_at(now), item.status == "active")
+        for item in owner.timers if item.status in ("active", "paused")
+    }
+
+
+async def timer_request(owner, legacy_device, data, context):
+    """Use the bound list, or scope a legacy TimerManager to its registered device."""
     def error(detail):
         return {"ok": False, "detail": detail}
 
@@ -21,20 +46,21 @@ async def timer_request(manager, device, data, context):
         return invalid
     if delta is not None and (type(delta) is not int or not 0 < abs(delta) <= 86400):
         return invalid
-    def timers():
-        return {key: timer for key, timer in manager.timers.items()
-                if timer.device_id == device and not timer.conversation_command}
 
-    available = timers()
+    available = _timers(owner, legacy_device)
     if op == "start":
         if timer_id or delta or not seconds:
             return invalid
         if len(available) >= 16:
             return error("Too many timers.")
-        hours, rem = divmod(seconds, 3600)
-        minutes, secs = divmod(rem, 60)
-        manager.start_timer(device, hours or None, minutes or None, secs or None,
-                            "en", name=label, context=context)
+        if legacy_device is None:
+            owner.async_set_context(context)
+            await owner.async_create_timer(name=label, duration=timedelta(seconds=seconds))
+        else:
+            hours, rem = divmod(seconds, 3600)
+            minutes, secs = divmod(rem, 60)
+            owner.start_timer(legacy_device, hours or None, minutes or None, secs or None,
+                              "en", name=label, context=context)
     elif op in ("update", "cancel"):
         matches = [(key, timer) for key, timer in available.items()
                    if (not timer_id or timer_id == key)
@@ -45,19 +71,25 @@ async def timer_request(manager, device, data, context):
         if op == "cancel":
             if delta or seconds:
                 return invalid
-            await manager.async_cancel_timer(key)
+            if legacy_device is None:
+                owner.async_set_context(context)
+            await owner.async_cancel_timer(key)
         else:
             if bool(delta) == bool(seconds):
                 return invalid
-            remaining = timer.seconds_left
-            change = delta if delta else seconds - remaining
-            if remaining == 0 or not 0 < remaining + change <= 86400:
+            remaining = timer.remaining
+            change = timedelta(seconds=delta) if delta else timedelta(seconds=seconds) - remaining
+            if not remaining or not timedelta(0) < remaining + change <= timedelta(days=1):
                 return invalid
-            await manager.async_add_time(key, timedelta(seconds=change))
+            if legacy_device is None:
+                owner.async_set_context(context)
+            await owner.async_add_time(key, change)
     elif op != "list" or label or timer_id or seconds or delta:
         return invalid
 
+    if op != "list":
+        available = _timers(owner, legacy_device)
     return {"ok": True, "detail": json.dumps([
-        {"id": key, "label": (timer.name or "")[:64], "seconds": timer.seconds_left,
-         "active": timer.is_active} for key, timer in timers().items()
+        {"id": key, "label": (timer.name or "")[:64], "seconds": ceil(timer.remaining.total_seconds()),
+         "active": timer.active} for key, timer in available.items()
     ], ensure_ascii=False)}

@@ -7,9 +7,13 @@ import re
 from aiohttp import web
 from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.components import http
+from homeassistant.components.assist_satellite.const import DATA_COMPONENT as SATELLITES
 from homeassistant.components.intent.const import TIMER_DATA
+from homeassistant.components.timer_list import async_get_timer_list_entity
+from homeassistant.components.timer_list.const import DATA_COMPONENT as TIMER_LISTS
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
-from homeassistant.helpers import entity_registry as er, network
+from homeassistant.helpers import device_registry as dr, entity_registry as er, network
 
 from .const import DOMAIN
 from .entertainment import _allowed
@@ -42,21 +46,75 @@ class ToolView(http.HomeAssistantView):
             return self.json({"ok": False, "detail": "Outcome unknown. Do not retry."})
 
 
+def _available(hass, entry):
+    if not entry or entry.disabled:
+        return False
+    state = hass.states.get(entry.entity_id)
+    return state is not None and state.state not in ("unavailable", "unknown")
+
+
+def _esphome_timer_list(hass, user, source, satellite, *, write):
+    """Follow the satellite's own link, even if its entities have been renamed."""
+    # ESPHome keeps its list available while disconnected, but drops timer
+    # events instead of replaying them when the device returns.
+    config = satellite.config_entry
+    if (config.entry_id != source.config_entry_id or config.state != ConfigEntryState.LOADED
+            or not config.runtime_data.available):
+        return None
+
+    target = satellite.timer_list_entity_id
+    if not target or TIMER_LISTS not in hass.data:
+        return None
+    entry = er.async_get(hass).async_get(target)
+    if (not _available(hass, entry) or entry.domain != "timer_list"
+            or entry.platform != source.platform or entry.device_id != source.device_id
+            or entry.config_entry_id != source.config_entry_id):
+        return None
+    # Every successful operation returns the remaining timers.
+    if (not user.permissions.check_entity(target, POLICY_READ)
+            or (write and not user.permissions.check_entity(target, POLICY_CONTROL))):
+        return None
+    entity = async_get_timer_list_entity(hass, target)
+    if not entity or entity.entity_id != target or not entity.available:
+        return None
+    return entity
+
+
 class RoomTimerView(ToolView):
     url = "/api/mentat/room_timer"
     name = "api:mentat:room_timer"
 
     async def run(self, hass, user, data):
-        satellite = data.pop("satellite", None)
-        if (not isinstance(satellite, str) or not re.fullmatch(r"assist_satellite\.[a-z0-9_]+", satellite)
-                or not user.permissions.check_entity(satellite, POLICY_CONTROL)):
+        source = data.pop("satellite", None)
+        if (not isinstance(source, str) or not re.fullmatch(r"assist_satellite\.[a-z0-9_]+", source)
+                or not user.permissions.check_entity(source, POLICY_CONTROL)):
             return {"ok": False, "detail": "No timer device."}
-        entry = er.async_get(hass).async_get(satellite)
+        unavailable = {"ok": False, "detail": "Timer device unavailable."}
+        registry = er.async_get(hass)
+        entry = registry.async_get(source)
+        if not _available(hass, entry) or not entry.device_id or SATELLITES not in hass.data:
+            return unavailable
+        device = dr.async_get(hass).async_get(entry.device_id, include_composite_devices=False)
+        satellite = hass.data[SATELLITES].get_entity(source)
+        if (not device or device.disabled or device.config_entry_id != entry.config_entry_id
+                or not satellite or satellite.entity_id != source or not satellite.available):
+            return unavailable
+
+        context = Context(user_id=user.id)
+        if entry.platform == "esphome":
+            entity = _esphome_timer_list(hass, user, entry, satellite, write=data.get("operation") != "list")
+            if entity is None:
+                return unavailable
+            return await timer_request(entity, None, data, context)
+
+        # Only handler-based satellites with no timer list may use the manager.
+        entries = er.async_entries_for_device(registry, device.id, include_disabled_entities=True)
+        if satellite.timer_list_entity_id or any(item.domain == "timer_list" for item in entries):
+            return unavailable
         manager = hass.data.get(TIMER_DATA)
-        if (not entry or not entry.device_id or not manager or not manager.is_timer_device(entry.device_id)
-                or not hass.states.get(satellite) or hass.states.get(satellite).state in ("unavailable", "unknown")):
-            return {"ok": False, "detail": "Timer device unavailable."}
-        return await timer_request(manager, entry.device_id, data, Context(user_id=user.id))
+        if not manager or not manager.is_timer_device(device.id):
+            return unavailable
+        return await timer_request(manager, device.id, data, context)
 
 
 _SWITCHABLE = ("light", "fan", "media_player")
