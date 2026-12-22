@@ -184,9 +184,9 @@ class HouseProfiles(unittest.TestCase):
             (card, style + "\n", "bc26809190aae8bd7776f9eed323d419e2493980fffa25c7391be43328001f2a"),
             # Same card with acknowledgment before tool use, brief signoffs and overheard speech handling.
             (request.consult_envelope(card, "summary", [("user", "prior")], "ask"),
-             style + "\n", "1cf9afd78e96f0c08359850a2a64ea9d9cb4860ea5d425f17e80f8bac02598bc"),
+             style + "\n", "5ce6c9503364aa05edd157c145f0524309863fc6c5769a45f33cda36a9eaebf8"),
             # Daemon prompt includes the action and verification policy across surfaces.
-            (daemon_prompt(), style, "a6b7a72839e0d758c6c861fcdea2fd70f46c1b39d1275f6b5c488f7d640368ca"),
+            (daemon_prompt(), style, "5720b949a9cf32cf5d944e32d7710b0c5bb998b4533b4a468a4d825ee71d85f3"),
         ):
             self.assertEqual(rendered.count(span), 1)
             rest = rendered.strip().replace(span, "")

@@ -48,7 +48,7 @@ class LiveSessionTest {
     private suspend fun withAgentAudio(check: suspend (Room) -> Unit) {
         val room = LiveKit.create(
             InstrumentationRegistry.getInstrumentation().targetContext,
-            overrides = voiceRoomOverrides(),
+            overrides = voiceRoomOverrides(InstrumentationRegistry.getInstrumentation().targetContext),
         )
         try {
             val endpoint = requireTokenEndpoint()

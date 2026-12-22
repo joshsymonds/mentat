@@ -1,6 +1,8 @@
 package gg.savecraft.mentat.session
 
 import android.media.AudioAttributes
+import android.media.AudioManager
+import io.livekit.android.audio.AudioSwitchHandler
 import android.media.MediaPlayer
 import sun.misc.Unsafe
 import gg.savecraft.mentat.core.SessionEvent
@@ -27,9 +29,17 @@ import kotlinx.coroutines.runBlocking
 class LiveKitSessionTest {
     @Test
     fun voiceMediaUsesAndroidRoutingForTheTailnet() {
-        val options = checkNotNull(voiceRoomOverrides().peerConnectionFactoryOptions)
+        val options = checkNotNull(voiceRoomOverrides(RuntimeEnvironment.getApplication()).peerConnectionFactoryOptions)
         assertTrue(options.disableNetworkMonitor)
         assertFalse(options.disableEncryption)
+    }
+
+    @Test
+    fun confirmedSessionRequestsTransientDuckingWithoutTakingPermanentFocus() {
+        val options = voiceRoomOverrides(RuntimeEnvironment.getApplication())
+        val handler = options.audioOptions?.audioHandler as AudioSwitchHandler
+        assertEquals(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, handler.focusMode)
+        assertTrue(handler.manageAudioFocus)
     }
 
     @Test

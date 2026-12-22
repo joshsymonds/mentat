@@ -2,12 +2,15 @@ package gg.savecraft.mentat.session
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.util.Log
 import gg.savecraft.mentat.R
 import gg.savecraft.mentat.core.SessionEvent
 import gg.savecraft.mentat.core.TranscriptSegment
+import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
+import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.LiveKitOverrides
 import livekit.org.webrtc.PeerConnectionFactory
 import io.livekit.android.events.DisconnectReason
@@ -103,7 +106,14 @@ internal suspend fun streamTranscript(
     }
 }
 
-internal fun voiceRoomOverrides() = LiveKitOverrides(
+internal fun voiceRoomOverrides(context: Context) = LiveKitOverrides(
+    // Keep LiveKit's route selection and focus release. Let the music app
+    // attenuate temporarily instead of losing focus as for a phone call.
+    audioOptions = AudioOptions(
+        audioHandler = AudioSwitchHandler(context.applicationContext).apply {
+            focusMode = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        },
+    ),
     // Android's WebRTC network monitor can pin ICE sockets to physical Wi-Fi
     // and omit the Tailscale tunnel. Let Android route them like signaling.
     peerConnectionFactoryOptions = PeerConnectionFactory.Options().apply {
@@ -114,7 +124,7 @@ internal fun voiceRoomOverrides() = LiveKitOverrides(
 class AndroidLiveKitSession(context: Context) : LiveKitSession {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val room: Room = LiveKit.create(appContext, overrides = voiceRoomOverrides())
+    private val room: Room = LiveKit.create(appContext, overrides = voiceRoomOverrides(appContext))
     private val mutableEvents = MutableSharedFlow<LiveKitEvent>(extraBufferCapacity = 8)
     private val mutableTranscripts = MutableSharedFlow<TranscriptSegment>(extraBufferCapacity = 8)
     private var disconnected = false

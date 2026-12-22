@@ -209,6 +209,8 @@ class RequestTest(unittest.TestCase):
         envelope = " ".join(consult_envelope("card", "", [], "Who was Alice Keck?").lower().split())
         self.assertIn("keep the call open when the conversation plausibly continues", envelope)
         self.assertIn("who was she", envelope)
+        self.assertIn("keep the call open after music and volume changes", envelope)
+        self.assertIn("lyrics", envelope)
         self.assertIn("do not offer anything else or more help", envelope)
 
     def test_consult_envelope_separates_place_finding_from_navigation(self):

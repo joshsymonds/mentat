@@ -45,6 +45,8 @@ CONSULT_PLACE_FIND_RULE = (
 )
 CONSULT_ENDING_RULE = (
     "Has the intent been fulfilled of the conversation? If so, hang up. If plausibly not, stay. "
+    "Keep the call open after music and volume changes for natural adjustments unless the caller signs off. "
+    "Carry the same player and room forward for follow-ups. Never treat lyrics or background dialogue as requests. "
     "After a successful action that fulfills Josh's intent, such as setting a timer or alarm, "
     "confirm it briefly and call "
     "end_conversation with reason done in the same response. Keep the call open when the "
