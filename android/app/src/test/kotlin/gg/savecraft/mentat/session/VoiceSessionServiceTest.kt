@@ -93,7 +93,7 @@ class VoiceSessionServiceTest {
 
         assertEquals(SessionState.Live, service.state.value)
         assertEquals("wss://voice.example.com" to "token", liveKit.connection)
-        assertTrue(liveKit.callOrder.indexOf("chime") < liveKit.callOrder.indexOf("buffer-start"))
+        assertTrue(liveKit.callOrder.indexOf("buffer-start") < liveKit.callOrder.indexOf("chime"))
         assertTrue(liveKit.callOrder.indexOf("buffer-start") < liveKit.callOrder.indexOf("connect"))
         assertTrue(liveKit.callOrder.indexOf("connect") < liveKit.callOrder.indexOf("mic"))
         assertTrue(liveKit.callOrder.indexOf("mic") < liveKit.callOrder.indexOf("buffer-end"))
@@ -102,33 +102,45 @@ class VoiceSessionServiceTest {
     }
 
     @Test
-    fun captureWaitsForChimeWhileTokenFetchStartsDuringPlayback() = runBlocking {
+    fun manualAssistCapturesWordsDuringTheChime() = runBlocking {
         val callOrder = Collections.synchronizedList(mutableListOf<String>())
         val chimeCompletion = CompletableDeferred<Unit>()
-        val fetchDuringPlayback = CompletableDeferred<Boolean>()
+        val captureStarted = CompletableDeferred<Unit>()
         val liveKit = FakeLiveKitSession(
             callOrder = callOrder,
             chimeCompletion = chimeCompletion,
+            captureStarted = captureStarted,
         )
-        val endpoint = RecordingTokenEndpoint(callOrder) {
-            fetchDuringPlayback.complete(liveKit.chimePlaying)
-        }
+        val endpoint = RecordingTokenEndpoint(callOrder)
         val service = controller(liveKit, endpoint, tokenDispatcher = ImmediateDispatcher())
         val start = async { service.start() }
 
-        assertTrue(withTimeout(2_000) { fetchDuringPlayback.await() })
-        assertEquals(listOf("chime", "fetch"), callOrder.toList())
+        withTimeout(2_000) { captureStarted.await() }
+        assertTrue(liveKit.chimePlaying)
+        assertEquals(listOf("fetch", "buffer-start", "chime"), callOrder.toList())
+        liveKit.speakQuestion("Navigate me to Best Price Auto Glass")
 
         chimeCompletion.complete(Unit)
         start.await()
 
-        assertTrue(callOrder.indexOf("chime-complete") < callOrder.indexOf("buffer-start"))
-        assertTrue(callOrder.indexOf("fetch") < callOrder.indexOf("buffer-start"))
+        assertEquals("Navigate me to Best Price Auto Glass", liveKit.questionDeliveredAtConnect)
+        assertTrue(callOrder.indexOf("chime-complete") < callOrder.indexOf("connect"))
         assertEquals("wss://voice.example.com" to "token", liveKit.connection)
     }
 
     @Test
-    fun chimeFailureStartsCaptureImmediatelyAndStillConnects() = runBlocking {
+    fun handsFreeWakeStillRequiresTheChimeBeforeRecording() = runBlocking {
+        val liveKit = FakeLiveKitSession()
+        controller(liveKit, requireChime = true).start()
+        assertTrue(liveKit.callOrder.indexOf("chime-complete") < liveKit.callOrder.indexOf("buffer-start"))
+
+        val failed = FakeLiveKitSession(chimeFailure = IllegalStateException("no chime"))
+        controller(failed, requireChime = true).start()
+        assertFalse("buffer-start" in failed.callOrder)
+    }
+
+    @Test
+    fun manualChimeFailureStillConnects() = runBlocking {
         val callOrder = Collections.synchronizedList(mutableListOf<String>())
         val fetchStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val liveKit = FakeLiveKitSession(
@@ -141,7 +153,7 @@ class VoiceSessionServiceTest {
         service.start()
         withTimeout(2_000) { fetchStarted.await() }
 
-        assertTrue(callOrder.indexOf("chime") < callOrder.indexOf("buffer-start"))
+        assertTrue(callOrder.indexOf("buffer-start") < callOrder.indexOf("chime"))
         assertTrue(callOrder.indexOf("buffer-start") < callOrder.indexOf("connect"))
         assertEquals("wss://voice.example.com" to "token", liveKit.connection)
         assertFalse(service.state.value is SessionState.Failed)
@@ -194,7 +206,7 @@ class VoiceSessionServiceTest {
         service.start()
 
         assertEquals(SessionState.Failed("connection refused"), service.state.value)
-        assertTrue(liveKit.callOrder.indexOf("chime") < liveKit.callOrder.indexOf("buffer-start"))
+        assertTrue(liveKit.callOrder.indexOf("buffer-start") < liveKit.callOrder.indexOf("chime"))
         assertTrue(liveKit.callOrder.indexOf("buffer-start") < liveKit.callOrder.indexOf("connect"))
         assertTrue(liveKit.callOrder.indexOf("connect") < liveKit.callOrder.indexOf("buffer-end"))
     }
@@ -405,6 +417,7 @@ class VoiceSessionServiceTest {
         stopService: () -> Unit = {},
         callContext: () -> CallContext? = { null },
         tokenDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        requireChime: Boolean = false,
     ) = VoiceSessionController(
         tokenEndpoint = tokenEndpoint,
         liveKitSession = liveKitSession,
@@ -412,6 +425,7 @@ class VoiceSessionServiceTest {
         scope = scope,
         callContext = callContext,
         tokenDispatcher = tokenDispatcher,
+        requireChime = requireChime,
     )
 
     private class ImmediateDispatcher : CoroutineDispatcher() {

@@ -224,53 +224,7 @@ internal class VoiceSessionController(
         }
         transition(SessionEvent.AssistInvoked)
         try {
-            coroutineScope {
-                val chimeResult = async(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        liveKitSession.playListeningChime()
-                    } catch (exception: CancellationException) {
-                        throw exception
-                    } catch (exception: Exception) {
-                        if (requireChime) throw exception
-                        Log.w("MentatAssist", "Unable to play listening chime", exception)
-                    }
-                }
-                val grantResult = async(tokenDispatcher) {
-                    try {
-                        // the context only colours the greeting; failing to read it never blocks a call
-                        val context = try {
-                            callContext()
-                        } catch (exception: Exception) {
-                            Log.w("MentatAssist", "Unable to read call context", exception)
-                            null
-                        }
-                        Result.success(tokenEndpoint.fetch(context))
-                    } catch (exception: CancellationException) {
-                        throw exception
-                    } catch (exception: Exception) {
-                        Result.failure(exception)
-                    }
-                }
-                chimeResult.await()
-                liveKitSession.withPreconnectAudio {
-                    val grant = grantResult.await().getOrElse { exception ->
-                        transition(SessionEvent.TokenFailed(exception.message ?: "Unable to fetch voice token"))
-                        return@withPreconnectAudio
-                    }
-                    currentCoroutineContext().ensureActive()
-                    transition(SessionEvent.TokenReceived(grant))
-                    try {
-                        liveKitSession.connect(grant.url, grant.token)
-                        currentCoroutineContext().ensureActive()
-                        liveKitSession.setMicEnabled(true)
-                        mutableMicEnabled.value = true
-                    } catch (exception: CancellationException) {
-                        throw exception
-                    } catch (exception: Exception) {
-                        transition(SessionEvent.ConnectFailed(exception.message ?: "Unable to connect to voice session"))
-                    }
-                }
-            }
+            startWithChime()
         } catch (exception: CancellationException) {
             throw exception
         } catch (exception: Exception) {
@@ -279,6 +233,62 @@ internal class VoiceSessionController(
                 SessionState.FetchingToken -> transition(SessionEvent.TokenFailed(reason))
                 is SessionState.Failed -> Unit
                 else -> transition(SessionEvent.ConnectFailed(reason))
+            }
+        }
+    }
+
+    private suspend fun startWithChime() = coroutineScope {
+        val grantResult = async(tokenDispatcher) {
+            try {
+                // the context only colours the greeting; failing to read it never blocks a call
+                val context = try {
+                    callContext()
+                } catch (exception: Exception) {
+                    Log.w("MentatAssist", "Unable to read call context", exception)
+                    null
+                }
+                Result.success(tokenEndpoint.fetch(context))
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Result.failure(exception)
+            }
+        }
+
+        suspend fun connect() {
+            val grant = grantResult.await().getOrElse { exception ->
+                transition(SessionEvent.TokenFailed(exception.message ?: "Unable to fetch voice token"))
+                return
+            }
+            currentCoroutineContext().ensureActive()
+            transition(SessionEvent.TokenReceived(grant))
+            try {
+                liveKitSession.connect(grant.url, grant.token)
+                currentCoroutineContext().ensureActive()
+                liveKitSession.setMicEnabled(true)
+                mutableMicEnabled.value = true
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                transition(SessionEvent.ConnectFailed(exception.message ?: "Unable to connect to voice session"))
+            }
+        }
+
+        if (requireChime) {
+            // A hands-free wake must finish the audible cue before capture.
+            liveKitSession.playListeningChime()
+            liveKitSession.withPreconnectAudio { connect() }
+        } else {
+            // An explicit press also captures words spoken during the cue.
+            liveKitSession.withPreconnectAudio {
+                try {
+                    liveKitSession.playListeningChime()
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    Log.w("MentatAssist", "Unable to play listening chime", exception)
+                }
+                connect()
             }
         }
     }
