@@ -263,7 +263,7 @@ export async function handleMcp(
   server.registerTool(
     'navigate_to',
     {
-      description: 'Start phone navigation to the selected place returned by find_places.',
+      description: 'Request directions to a selected find_places result. A launch confirms only handoff to the phone.',
       inputSchema: {
         name: z.string().min(1),
         address: z.string().min(1),
@@ -275,7 +275,9 @@ export async function handleMcp(
     async ({ name, address, place_id, lat, lng }) => {
       try {
         const outcome = await bridge.dispatch({ kind: 'navigate', name, address, place_id, lat, lng });
-        return textResult(outcome.detail);
+        return textResult(outcome.detail === 'launched'
+          ? 'Directions request launched. Route guidance is unverified.'
+          : outcome.detail);
       } catch (error) {
         return errorResult(error);
       }

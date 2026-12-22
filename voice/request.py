@@ -21,8 +21,9 @@ TURN_EFFORT = "low"
 CONSULT_FRAMING = (
     "Your answer is streamed to the voice as it arrives. "
     "Keep facts, outcomes and uncertainty intact, in concise spoken prose. "
-    "Use tools silently for routine tasks. Speak just the result. "
-    "Only for genuinely slow work, acknowledge the request, not its outcome, in a few words. "
+    "For actions and lookups, acknowledge the request in a few words before the first tool. "
+    "Wait for the result and briefly report success, failure or uncertainty before hanging up. "
+    "For navigation, a launch confirms only that directions were requested, not that guidance started. "
     "Do not say or imply anything is set, sent, or done until the relevant tool succeeds."
 )
 CONSULT_SMS_RULE = (

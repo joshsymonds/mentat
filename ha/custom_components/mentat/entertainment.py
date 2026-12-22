@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ _TV = "media_player.lg_webos_tv_oled65g2pua"
 _AVR = "media_player.denon_avr_x1700h"
 _PLAYERS = {"living room": "media_player.living_room_ma", "whole house": "media_player.whole_house"}
 _INPUTS = ("Apple TV", "Steam Machine")
+_CHECKS = 21  # One immediate read, then up to four seconds for device feedback.
 
 
 def _parse(body: bytes) -> dict:
@@ -115,6 +117,73 @@ def _volume_targets(audio, room_only):
     return [_PLAYERS["whole house"], *room, "media_player.gnomon"]
 
 
+def _read(hass, user, entity):
+    if _allowed(hass, user, entity, POLICY_READ):
+        state = hass.states.get(entity)
+        if state and state.state not in ("unknown", "unavailable"):
+            return state
+    return None
+
+
+def _volume_player(hass, user, data):
+    # Mirror the queued script's priority. Don't guess if a higher-priority
+    # player is hidden, or take credit for an unrelated player's change.
+    for entity in _volume_targets(data["audio"], data["room_only"]):
+        state = _read(hass, user, entity)
+        if state is None:
+            break
+        if entity == _AVR:
+            if state.state == "on" and state.attributes.get("source") != "WiiM":
+                return entity, state.attributes.get("volume_level")
+        elif state.state == "playing":
+            return entity, state.attributes.get("volume_level")
+    return None, None
+
+
+def _playback(hass, user, data):
+    state = _read(hass, user, _PLAYERS[data["target"]])
+    if state:
+        return state.state, state.attributes.get("media_content_id")
+    return None
+
+
+async def _verify_music(hass, user, data, before):
+    # Only read state after dispatch. A completed HA script can be a no-op.
+    volume = data["action"] == "volume"
+    detail = ("Volume adjustment requested. Change unconfirmed." if volume else
+              "Playlist requested. New playback unconfirmed.")
+    for attempt in range(_CHECKS):
+        if attempt:
+            await asyncio.sleep(0.2)
+        if volume:
+            player, old = before
+            current, new = _volume_player(hass, user, data)
+            if (not player or player != current or
+                    any(type(n) not in (float, int) or not 0 <= n <= 1 for n in (old, new))):
+                break
+            if (new > old and data["direction"] == "up") or (new < old and data["direction"] == "down"):
+                return _result(True, f"Player volume changed from {old:.0%} to {new:.0%}.")
+        else:
+            now = _playback(hass, user, data)
+            if not before or not now:
+                break
+            # The player reports tracks, not playlist identity. Don't claim the
+            # playlist was verified or expose media titles from a shared room.
+            if now[0] != "playing" or not now[1] or now[1] == before[1]:
+                detail = "Playlist requested. New playback unconfirmed."
+                continue
+            if data["target"] == "whole house":
+                return _result(True, "Whole house group is playing a new track. Individual rooms not verified.")
+            avr = _read(hass, user, _AVR)
+            if avr and avr.state == "on" and avr.attributes.get("source") == "WiiM":
+                if avr.attributes.get("is_volume_muted") is True:
+                    detail = "Player started a new track but the receiver is muted."
+                    continue
+                return _result(True, "Living room is playing a new track. Receiver on WiiM.")
+            detail = "Player started a new track. Receiver on WiiM unconfirmed."
+    return _result(False, detail + " Do not retry.")
+
+
 async def _handle(hass: HomeAssistant, user: User, data: dict) -> dict:
     """Dispatch one validated action under the authenticated HA user's context."""
     action = data["action"]
@@ -160,6 +229,10 @@ async def _handle(hass: HomeAssistant, user: User, data: dict) -> dict:
         targets.append(f"script.{service}")
     if not all(_allowed(hass, user, entity) for entity in targets):
         return _result(False, "I can't control that equipment.")
+    if action == "volume":
+        before = _volume_player(hass, user, data)
+    elif action == "playlist":
+        before = _playback(hass, user, data)
     try:
         await hass.services.async_call(
             domain, service, fields, blocking=True, context=Context(user_id=user.id)
@@ -172,9 +245,7 @@ async def _handle(hass: HomeAssistant, user: User, data: dict) -> dict:
         if not _can_read_tv(hass, user):
             return _result(False, "TV status is no longer accessible. Do not retry.")
         return _tv_status(hass, data["source"])
-    if action == "volume":
-        return _result(True, "Volume adjustment requested. Change not confirmed.")
-    return _result(True, "Playlist requested. Playback not confirmed.")
+    return await _verify_music(hass, user, data, before)
 
 
 class EntertainmentView(http.HomeAssistantView):

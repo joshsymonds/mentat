@@ -178,12 +178,13 @@ class RequestTest(unittest.TestCase):
             [("user", former_cue), ("assistant", "Reply")],
         )
 
-    def test_consult_envelope_speaks_only_the_result_for_routine_actions(self):
+    def test_consult_envelope_acknowledges_before_action_then_reports_result(self):
         envelope = " ".join(consult_envelope("card", "", [], "Set a timer").lower().split())
-        self.assertNotIn("immediately stream a brief", envelope)
-        self.assertIn("use tools silently for routine tasks", envelope)
-        self.assertIn("only for genuinely slow work", envelope)
-        self.assertIn("acknowledge the request, not its outcome", envelope)
+        self.assertNotIn("use tools silently", envelope)
+        self.assertIn("acknowledge the request", envelope)
+        self.assertIn("before the first tool", envelope)
+        self.assertIn("wait for the result", envelope)
+        self.assertIn("failure", envelope)
         self.assertIn(
             "do not say or imply anything is set, sent, or done until the relevant tool succeeds",
             envelope,

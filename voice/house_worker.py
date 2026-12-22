@@ -232,6 +232,9 @@ class TurnController:
                     for piece in chunks.feed(item):
                         reply.audio.put_nowait(piece)
                 elif isinstance(item, ToolStart):
+                    # Don't hold an unpunctuated acknowledgment until the result.
+                    for piece in chunks.flush():
+                        reply.audio.put_nowait(piece)
                     reply.actions.append(dict(tool=item.name, status="uncertain"))
                 elif isinstance(item, ToolResult):
                     action = next((a for a in reply.actions

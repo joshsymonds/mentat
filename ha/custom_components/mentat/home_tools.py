@@ -1,6 +1,7 @@
 """Narrow authenticated tool endpoints. No utterance or service name is accepted."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -151,6 +152,37 @@ def inventory(hass, user):
     return json.dumps(rows, separators=(",", ":"), ensure_ascii=False)
 
 
+_CHECKS = 11  # Allow up to two seconds of the six-second HTTP budget.
+
+
+def _matches(state, action, value, previous_track):
+    if not state or state.state in ("unknown", "unavailable"):
+        return False
+    attrs = state.attributes
+    if action in ("on", "off"):
+        if state.domain == "media_player" and action == "on":
+            return state.state in ("on", "playing", "paused", "idle", "buffering")
+        return state.state == action
+    if action in ("mute", "unmute"):
+        return attrs.get("is_volume_muted") is (action == "mute")
+    if action in ("pause", "resume"):
+        return state.state == ("paused" if action == "pause" else "playing")
+    if action in ("next", "previous"):
+        track = attrs.get("media_content_id")
+        return bool(previous_track and track and track != previous_track)
+    if action in ("speed", "brightness"):
+        if value == 0:
+            return state.state == "off"
+        if state.state != "on":
+            return False
+    if action == "brightness":
+        level = attrs.get("brightness")
+        return type(level) in (int, float) and abs(level - value * 255 / 100) <= 0.5
+    field = _ACTIONS[action][2]
+    expected = value / 100 if action == "volume" else value
+    return type(attrs.get(field)) in (int, float) and attrs[field] == expected
+
+
 class HomeDevicesView(ToolView):
     url = "/api/mentat/home_devices"
     name = "api:mentat:home_devices"
@@ -180,6 +212,7 @@ class HomeDevicesView(ToolView):
             return invalid
         if action in ("mute", "unmute"):
             payload["is_volume_muted"] = action == "mute"
+        previous = {}
         for entity in targets:
             state = hass.states.get(entity)
             if (not state or state.domain != domain or state.state in ("unknown", "unavailable")
@@ -188,5 +221,19 @@ class HomeDevicesView(ToolView):
             if field == "temperature" and not (state.attributes.get("min_temp", 100) <= value
                                                <= state.attributes.get("max_temp", 0)):
                 return invalid
+            if action in ("next", "previous") and _allowed(hass, user, entity, POLICY_READ):
+                previous[entity] = state.attributes.get("media_content_id")
         await hass.services.async_call(domain, service, payload, blocking=True, context=Context(user_id=user.id))
-        return {"ok": True, "detail": "Command sent. Read state before claiming verification."}
+        for attempt in range(_CHECKS):
+            if attempt:
+                await asyncio.sleep(0.2)
+            confirmed = sum(
+                _allowed(hass, user, entity, POLICY_READ)
+                and _matches(hass.states.get(entity), action, value, previous.get(entity))
+                for entity in targets
+            )
+            if confirmed == len(targets):
+                effect = "Track change" if action in ("next", "previous") else "Requested state"
+                return {"ok": True, "detail": f"{effect} confirmed on all targets."}
+        return {"ok": False, "detail": f"Confirmed {confirmed} of {len(targets)} targets. "
+                                      "Remaining outcomes unknown. Do not retry."}

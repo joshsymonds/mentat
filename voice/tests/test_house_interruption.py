@@ -182,6 +182,20 @@ class Interruption(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args[0] for call in stop.await_args_list], expected)
         self.assertEqual(self.sink.discards, expected)
 
+    async def test_acknowledgment_reaches_speaker_before_delayed_tool_result(self):
+        self.daemon.text = "Checking the volume"
+        self.synth.pieces = [self.daemon.text, "Volume is up."]
+        await self.mic("Louder.")
+        await until(lambda: self.daemon.events)
+        events = self.daemon.events[-1]
+        events.put_nowait(dict(kind="tool_start", tool="entertainment"))
+        await until(lambda: len(self.sink.frames) == 2)
+        self.assertEqual(self.synth.generated, [self.daemon.text])
+        events.put_nowait(dict(kind="tool_result", tool="entertainment", content="36%"))
+        events.put_nowait(dict(kind="text_delta", text="Volume is up."))
+        await until(lambda: len(self.sink.frames) == 4)
+        self.assertEqual(self.synth.generated, self.synth.pieces)
+
     async def test_early_correction_keeps_first_words_and_cancels_only_its_response(self):
         first = await self.turn()
         await self.mic("actually")

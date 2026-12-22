@@ -1009,8 +1009,11 @@ describe('POST /mcp', () => {
       const call = client.callTool({ name: testCase.name, arguments: testCase.arguments });
       const command = JSON.parse(await readLine(reader)) as Record<string, unknown>;
       expect(command).toMatchObject({ kind: testCase.kind, ...testCase.arguments });
-      await fetch(`${base}/v1/phone/results`, { method: 'POST', body: JSON.stringify({ id: command.id, status: 'ok', detail: 'ok' }) });
-      await expect(call).resolves.toMatchObject({ content: [{ type: 'text', text: 'ok' }] });
+      await fetch(`${base}/v1/phone/results`, { method: 'POST', body: JSON.stringify({ id: command.id, status: 'ok', detail: 'launched' }) });
+      const text = testCase.kind === 'navigate'
+        ? 'Directions request launched. Route guidance is unverified.'
+        : 'launched';
+      await expect(call).resolves.toMatchObject({ content: [{ type: 'text', text }] });
     }
 
     const signedOff = await client.callTool({ name: 'end_conversation', arguments: { reason: 'signoff' } });

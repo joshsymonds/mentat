@@ -4,7 +4,7 @@ import asyncio
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tool_fakes import (
     BadRequest, Forbidden, Request, TooLarge, Unavailable, UnsupportedMediaType, entertainment,
@@ -27,6 +27,7 @@ def playlist(name, source, number):
 
 class EntertainmentTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.object(entertainment, "_CHECKS", 1, create=True))
         self.view = entertainment.EntertainmentView()
         self.user = NS(id="bridge", permissions=NS(check_entity=Mock(return_value=True)))
         self.call = AsyncMock()
@@ -39,9 +40,9 @@ class EntertainmentTest(unittest.IsolatedAsyncioTestCase):
         self.states = {
             TV: NS(state="on", attributes={"app_id": "com.webos.app.hdmi2"}),
             AVR: NS(state="on", attributes={"source": "Apple TV", "volume_level": 0.4}),
-            ROOM: NS(state="playing"), GROUP: NS(state="idle"),
+            ROOM: NS(state="playing", attributes={"volume_level": 0.33, "media_content_id": "old"}), GROUP: NS(state="idle", attributes={}),
             "media_player.living_room_apple_tv": NS(state="off"),
-            "media_player.living_room": NS(state="idle"), "media_player.gnomon": NS(state="idle"),
+            "media_player.living_room": NS(state="idle", attributes={}), "media_player.gnomon": NS(state="idle", attributes={}),
             **{f"script.{name}": NS(state="off") for name in
                ("living_room_tv", "living_room_volume", "olive_rainforest")},
         }
@@ -136,9 +137,65 @@ class EntertainmentTest(unittest.IsolatedAsyncioTestCase):
             self.dispatched("script", "living_room_volume", fields)
         for target in ["living room", "whole house"]:
             name = "Olive's Rainforest Music"
-            self.assertTrue((await self.post(PLAY | dict(name=name, target=target)))["ok"])
+            self.assertFalse((await self.post(PLAY | dict(name=name, target=target)))["ok"])
             self.dispatched("script", "olive_rainforest", {"room_only": target == "living room"})
         self.listing.assert_not_awaited()
+
+    async def test_playlist_waits_for_late_receiver_input_without_replay(self):
+        self.states[ROOM].state = "idle"
+        self.states[AVR].state = "off"
+        def play(*args, **kwargs):
+            self.states[ROOM].state = "playing"
+            self.states[ROOM].attributes["media_content_id"] = "new"
+        def ready(*args):
+            self.states[AVR] = NS(state="on", attributes={"source": "WiiM"})
+        self.call.side_effect = play
+        with patch.object(entertainment, "_CHECKS", 2, create=True), patch.object(
+                asyncio, "sleep", new=AsyncMock(side_effect=ready)) as wait:
+            result = await self.post(PLAY | {"name": "Olive's Rainforest Music"})
+        self.assertTrue(result["ok"])
+        self.assertIn("playing", result["detail"])
+        self.assertIn("WiiM", result["detail"])
+        wait.assert_awaited_once()
+        self.call.assert_awaited_once()
+
+    async def test_no_confirmation_from_stale_playback_or_wrong_input(self):
+        self.states[AVR].attributes["source"] = "WiiM"
+        self.assertFalse((await self.post(PLAY | {"owner": "josh"}))["ok"])
+        self.states[AVR].attributes["source"] = "Apple TV"
+        self.call.side_effect = lambda *a, **kw: self.states[ROOM].attributes.update(media_content_id="other")
+        result = await self.post(PLAY | {"owner": "josh"})
+        self.assertFalse(result["ok"])
+        self.assertIn("WiiM", result["detail"])
+        self.assertIn("Do not retry", result["detail"])
+
+    async def test_volume_requires_matching_direction_and_player(self):
+        for change, expected in [(0.36, True), (0.30, False), (0.33, False), (None, False)]:
+            self.states[ROOM].attributes["volume_level"] = 0.33
+            def adjust(*args, **kwargs):
+                self.states[ROOM].attributes["volume_level"] = change
+                self.states[GROUP].attributes["volume_level"] = 0.80
+            self.call.side_effect = adjust
+            result = await self.post(VOLUME)
+            self.assertEqual(result["ok"], expected)
+            self.assertIn("36%" if expected else "Do not retry", result["detail"])
+            self.call.assert_awaited_once()
+            self.call.reset_mock()
+
+    async def test_verification_rechecks_read_access(self):
+        def change(*args, **kwargs):
+            self.states[ROOM].attributes["volume_level"] = 0.60
+            self.user.permissions.check_entity.side_effect = lambda e, p: p != "read"
+        self.call.side_effect = change
+        result = await self.post(VOLUME)
+        self.assertFalse(result["ok"])
+        self.assertNotIn("60%", result["detail"])
+        self.call.assert_awaited_once()
+
+    async def test_group_volume_ignores_unrelated_room_change(self):
+        self.states[GROUP] = NS(state="playing", attributes={"volume_level": 0.4})
+        self.call.side_effect = lambda *a, **kw: self.states[ROOM].attributes.update(volume_level=0.36)
+        self.assertFalse((await self.post(VOLUME | {"room_only": False}))["ok"])
 
     async def test_tv_reports_state_after_dispatch_even_on_timeout(self):
         def switch(*args, **kwargs):
@@ -168,7 +225,7 @@ class EntertainmentTest(unittest.IsolatedAsyncioTestCase):
             (PLAY | {"name": "early bird"}, ROOM, 3),
         ]:
             result = await self.post(data)
-            self.assertTrue(result["ok"])
+            self.assertFalse(result["ok"])  # unchanged playback isn't a confirmation
             self.assertIn("request", result["detail"].lower())
             self.dispatched("music_assistant", "play_media", {
                 "entity_id": target, "media_id": f"library://playlist/{number}",

@@ -46,7 +46,11 @@ FAKES = {
     "aiohttp": NS(web=WEB),
     "homeassistant": NS(),
     "homeassistant.auth.permissions.const": NS(POLICY_CONTROL="control", POLICY_READ="read"),
-    "homeassistant.config_entries": NS(ConfigEntry=object),
+    "homeassistant.config_entries": NS(ConfigEntry=object, ConfigEntryState=NS(LOADED="loaded")),
+    "homeassistant.components.assist_satellite.const": NS(DATA_COMPONENT="satellites"),
+    "homeassistant.components.intent.const": NS(TIMER_DATA="timers"),
+    "homeassistant.components.timer_list": NS(async_get_timer_list_entity=Mock()),
+    "homeassistant.components.timer_list.const": NS(DATA_COMPONENT="timer_lists"),
     "homeassistant.const": NS(Platform=NS(CONVERSATION="conversation")),
     "homeassistant.core": NS(HomeAssistant=object, Context=NS),
     "homeassistant.components.homeassistant": NS(exposed_entities=NS(
@@ -54,13 +58,14 @@ FAKES = {
     )),
     "homeassistant.components": NS(conversation=ASSIST, http=HTTP),
     "homeassistant.helpers": NS(
+        device_registry=Mock(), entity_registry=Mock(),
         network=NS(is_cloud_connection=lambda hass: hass.cloud),
     ),
 }
 COMPONENTS = str(Path(__file__).resolve().parents[1] / "custom_components")
 with patch.dict(sys.modules, FAKES), patch.object(sys, "path", [COMPONENTS, *sys.path]):
     import mentat
-    from mentat import entertainment
+    from mentat import entertainment, home_tools
 
 class Request(dict):
     def __init__(self, hass, body=None, *, peer="127.0.0.1", remote="127.0.0.1"):
