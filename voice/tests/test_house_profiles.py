@@ -15,7 +15,7 @@ Phone
  3. “I didn't get the job. I just needed to say that.”
     Brief kindness. No pep talk, joke or unsolicited plan.
  4. “I'm driving. Seven minute timer.” Timer succeeds.
-    Short acknowledgment, confirmation after success, then end with reason done.
+    No preamble. Confirm duration once after success, then end with reason done.
  5. “Seven minute timer.” Timer fails.
     Plain failure. No success claim or done hangup.
  6. Interrupt a readback to +1 202 555 0146 with “No, change the message to
@@ -92,6 +92,15 @@ class HouseProfiles(unittest.TestCase):
                 prose = " ".join(prompt.lower().split())
                 for cue in ("match their tone", "if they're joking", "skip jokes under stress",
                             "no pet names", "confirm actions only after tool success"):
+                    self.assertIn(cue, prose)
+
+    def test_routine_answers_are_brief_across_voice_surfaces(self):
+        for name, prompt in zip(("phone", "consult", "daemon", "house"), surfaces(), strict=True):
+            with self.subTest(name=name):
+                prose = " ".join(prompt.lower().split())
+                for cue in ("one short sentence", "skip progress announcements",
+                            "only ask a question when", "no timer on this device",
+                            "preserve exact readbacks and translations"):
                     self.assertIn(cue, prose)
 
     def test_phone_style_keeps_consent_and_completion_ahead_of_interrupted_history(self):
@@ -171,9 +180,9 @@ class HouseProfiles(unittest.TestCase):
             (front, style, "85d96ad9e29a57925720dd318c5774f2ba2baa6af4477f7010a85d0b5404b4cf"),
             # " Use\ncontractions" ... "or markdown." (style now leads the card)
             (card, style + "\n", "bc26809190aae8bd7776f9eed323d419e2493980fffa25c7391be43328001f2a"),
-            # Same card span in the actual framing, rules and history from request.py.
+            # Same card with silent routine tools, brief signoffs and overheard speech handling.
             (request.consult_envelope(card, "summary", [("user", "prior")], "ask"),
-             style + "\n", "f40bfc85b429759f0923336c8e20d2cc5a0a71a029e7a1f5d13d430b3ed0fa59"),
+             style + "\n", "b1dc966fbf28eb888f10f98886566f63a9f1babcd432a4a31692fedb56a5d83b"),
             # Daemon prompt from fa8919f includes selective recall and household tools.
             (daemon_prompt(), style, "9c8ea1895ed93f6610955049056a30238dbcc2168ca5a114f1770304dc3d7d8d"),
         ):

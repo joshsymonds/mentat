@@ -3089,6 +3089,20 @@ class AgentSourceContractTest(unittest.TestCase):
             "mcp__mentat__end_conversation", False, "Conversation ended: done"
         )
 
+        # The SDK can append a second goodbye after the hang-up result.
+        # Drain the stream to done but never speak that extra model turn.
+        agent._voice_mode = "normal"
+        goodbye = b'{"kind":"text_delta","text":"Goodbye."}'
+        hangup = json.dumps({
+            "kind": "tool_result", "tool": "mcp__mentat__end_conversation",
+            "is_error": False, "content": "Conversation ended: signoff",
+        }).encode()
+        done = b'{"kind":"done"}'
+        failed = hangup.replace(b"false", b"true")
+        self.assertEqual(asyncio.run(run_turn([failed, goodbye, done], "Bye")), ["Goodbye."])
+        self.assertEqual(asyncio.run(run_turn([goodbye, hangup, goodbye, done], "Bye")), ["Goodbye."])
+        self.assertEqual(asyncio.run(run_turn([end_wire[1], goodbye, done], "An aside")), [])
+
     def test_interpreter_mode_updates_stt_endpointing_and_ending_policy(self):
         agent_path = Path(__file__).resolve().parents[1] / "agent.py"
         tree = ast.parse(agent_path.read_text())

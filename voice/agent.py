@@ -1328,6 +1328,10 @@ class FrontAgent(Agent):
                     async for data in response.content.iter_any():
                         for item in turn.feed(data):
                             if isinstance(item, str):
+                                # An SDK completion after the closing tool can repeat
+                                # the goodbye or comment on a deliberately silent exit.
+                                if end_tool_succeeded:
+                                    continue
                                 saw_text = True
                                 if sms_buffer is not None:
                                     sms_buffer.add(item)
@@ -1362,9 +1366,11 @@ class FrontAgent(Agent):
                                         item.name,
                                         " failed" if item.is_error else "",
                                     )
-                                if item.name == END_CONVERSATION_TOOL and not item.is_error:
-                                    end_tool_succeeded = True
                                 if item.name == END_CONVERSATION_TOOL:
+                                    end_tool_succeeded = not item.is_error and (
+                                        self._voice_mode != "interpreter"
+                                        or item.content == "Conversation ended: signoff"
+                                    )
                                     self._ending_policy.tool_result_seen(
                                         item.name, item.is_error, item.content
                                     )

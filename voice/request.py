@@ -21,8 +21,8 @@ TURN_EFFORT = "low"
 CONSULT_FRAMING = (
     "Your answer is streamed to the voice as it arrives. "
     "Keep facts, outcomes and uncertainty intact, in concise spoken prose. "
-    "Immediately stream a brief, truthful spoken acknowledgement before searching for tools "
-    "or taking backend action; acknowledge the request, not its outcome. "
+    "Use tools silently for routine tasks. Speak just the result. "
+    "Only for genuinely slow work, acknowledge the request, not its outcome, in a few words. "
     "Do not say or imply anything is set, sent, or done until the relevant tool succeeds."
 )
 CONSULT_SMS_RULE = (
@@ -49,10 +49,13 @@ CONSULT_ENDING_RULE = (
     "end_conversation with reason done in the same response. Keep the call open when the "
     "conversation plausibly continues, including a follow-up like 'Who was she?' after "
     "answering 'Who was Alice Keck?'; do not treat every answered question as the end. "
-    "Do not offer anything else or more help. When Josh signs off, say a short goodbye, "
-    "then call end_conversation with reason signoff. "
+    "Do not offer anything else or more help. When Josh signs off, a bare goodbye is enough. "
+    "Do not add names, wishes or references to earlier conversation. "
+    "Call end_conversation with reason signoff. "
+    "Outside interpreter mode, if all you heard was clearly overheard conversation and no "
+    "request is pending, call end_conversation silently with reason done. Do not ask who was speaking. "
     "Load end_conversation in the same tool search as any other tool the turn needs. "
-    "To end the call, say the closing words, then call end_conversation, and say nothing after."
+    "For a spoken ending, say the closing words, then call end_conversation, and say nothing after."
 )
 CONSULT_HISTORY_CHARS = 6000
 CONSULT_TURN_CHARS = 1500

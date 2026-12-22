@@ -178,17 +178,24 @@ class RequestTest(unittest.TestCase):
             [("user", former_cue), ("assistant", "Reply")],
         )
 
-    def test_consult_envelope_acknowledges_truthfully_before_backend_action(self):
+    def test_consult_envelope_speaks_only_the_result_for_routine_actions(self):
         envelope = " ".join(consult_envelope("card", "", [], "Set a timer").lower().split())
-        self.assertIn(
-            "immediately stream a brief, truthful spoken acknowledgement before searching for tools or taking backend action",
-            envelope,
-        )
+        self.assertNotIn("immediately stream a brief", envelope)
+        self.assertIn("use tools silently for routine tasks", envelope)
+        self.assertIn("only for genuinely slow work", envelope)
         self.assertIn("acknowledge the request, not its outcome", envelope)
         self.assertIn(
             "do not say or imply anything is set, sent, or done until the relevant tool succeeds",
             envelope,
         )
+
+    def test_overheard_asides_and_signoffs_do_not_invite_more_conversation(self):
+        recent = [("user", "Thank you."), ("assistant", "You're welcome.")]
+        envelope = consult_envelope("card", "", recent, "That's the rice. It'll be done.").lower()
+        self.assertIn("clearly overheard conversation", envelope)
+        self.assertIn("end_conversation silently", envelope)
+        self.assertIn("a bare goodbye", envelope)
+        self.assertIn("do not ask who was speaking", envelope)
 
     def test_consult_envelope_ends_after_a_fulfilled_action_and_confirmation(self):
         envelope = " ".join(consult_envelope("card", "", [], "Set a timer").lower().split())
